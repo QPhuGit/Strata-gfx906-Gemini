@@ -19,8 +19,8 @@ __global__ void __launch_bounds__(256) k_bf16_fdot2_tiled64(
     float* __restrict__ Y,
     int M, int N, int K) {
     constexpr int BK = 32, LDS_STRIDE = 40;   // halves per LDS row (80 B: 16-byte aligned, and 8 consecutive rows hit 8 different bank groups)
-    __shared__ alignas(16) half_t sX[64 * LDS_STRIDE];
-    __shared__ alignas(16) half_t sW[64 * LDS_STRIDE];
+    __shared__ __align__(16) half_t sX[64 * LDS_STRIDE];
+    __shared__ __align__(16) half_t sW[64 * LDS_STRIDE];
     const int tid = threadIdx.x;
     const int tx = tid & 15, ty = tid >> 4;
     const int m_blk = blockIdx.y * 64, n_blk = blockIdx.x * 64;
