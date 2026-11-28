@@ -87,6 +87,13 @@ __device__ __forceinline__ float wave32_sum(float v) {
     v += __shfl_xor(v, 8, 32);
     v += __shfl_xor(v, 16, 32);
     return v;
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xB1, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4E, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x101F));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x128, 0xf, 0xf, false));
+    v += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x401F));
+    return v;
 #else
     v += __shfl_xor(v, 1, 32);
     v += __shfl_xor(v, 2, 32);
@@ -104,6 +111,13 @@ __device__ __forceinline__ float wave32_max(float v) {
     v = fmaxf(v, __shfl_xor(v, 4, 32));
     v = fmaxf(v, __shfl_xor(v, 8, 32));
     v = fmaxf(v, __shfl_xor(v, 16, 32));
+    return v;
+#elif defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0xB1, 0xf, 0xf, false)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x4E, 0xf, 0xf, false)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x101F)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, v), 0x128, 0xf, 0xf, false)));
+    v = fmaxf(v, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), 0x401F)));
     return v;
 #else
     v = fmaxf(v, __shfl_xor(v, 1, 32));

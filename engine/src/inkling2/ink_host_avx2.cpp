@@ -114,9 +114,8 @@ float dot_mx8_row(const uint8_t* w, const uint8_t* sc, const float* x, int cols,
         const float* xb = x + b * 32;
         __m256 acc = _mm256_setzero_ps();
         for (int k = 0; k < 32; k += 8) {
-            const __m256 wf = _mm256_setr_ps(
-                e4_lut[wb[k + 0]], e4_lut[wb[k + 1]], e4_lut[wb[k + 2]], e4_lut[wb[k + 3]],
-                e4_lut[wb[k + 4]], e4_lut[wb[k + 5]], e4_lut[wb[k + 6]], e4_lut[wb[k + 7]]);
+            const __m256i idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb + k)));
+            const __m256 wf = _mm256_i32gather_ps(e4_lut, idx, 4);
             acc = _mm256_fmadd_ps(wf, _mm256_loadu_ps(xb + k), acc);
         }
         vsum = _mm256_fmadd_ps(acc, _mm256_set1_ps(u8_lut[sc[b]]), vsum);
@@ -160,16 +159,17 @@ float dot_sk_sub64(const uint8_t* pl, int fmt, int g, const int8_t* qs, float x_
     } else {
         alignas(32) uint8_t u[64];
         if (fmt == kFmtS2_K) {
-            const uint8_t* p = pl + g * 16;
-            for (int i = 0; i < 16; ++i) {
-                const uint8_t b = p[i];
-                u[4 * i + 0] = (uint8_t)(b & 3u);
-                u[4 * i + 1] = (uint8_t)((b >> 2) & 3u);
-                u[4 * i + 2] = (uint8_t)((b >> 4) & 3u);
-                u[4 * i + 3] = (uint8_t)(b >> 6);
-            }
-            isum = avx2_dot_u8_i8_64(_mm256_load_si256(reinterpret_cast<const __m256i*>(u)),
-                                     _mm256_load_si256(reinterpret_cast<const __m256i*>(u + 32)), qs);
+            const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pl + g * 16));
+            const __m128i m3  = _mm_set1_epi8(3);
+            const __m128i b0  = _mm_and_si128(raw, m3);
+            const __m128i b1  = _mm_and_si128(_mm_srli_epi16(raw, 2), m3);
+            const __m128i b2  = _mm_and_si128(_mm_srli_epi16(raw, 4), m3);
+            const __m128i b3  = _mm_and_si128(_mm_srli_epi16(raw, 6), m3);
+            const __m128i p01l = _mm_unpacklo_epi8(b0, b1), p01h = _mm_unpackhi_epi8(b0, b1);
+            const __m128i p23l = _mm_unpacklo_epi8(b2, b3), p23h = _mm_unpackhi_epi8(b2, b3);
+            const __m256i u0 = _mm256_set_m128i(_mm_unpackhi_epi16(p01l, p23l), _mm_unpacklo_epi16(p01l, p23l));
+            const __m256i u1 = _mm256_set_m128i(_mm_unpackhi_epi16(p01h, p23h), _mm_unpacklo_epi16(p01h, p23h));
+            isum = avx2_dot_u8_i8_64(u0, u1, qs);
             return eff * (x_d * (float)isum - 1.5f * x_s);
         } else if (fmt == kFmtS3_K) {
             const uint8_t* p = pl + g * 16;

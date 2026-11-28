@@ -700,14 +700,14 @@ public:
         (void)blaslt_.init(mem_info_.is_uma, mem_info_.gen);
         blaslt_.warmup(mem_info_.is_uma, stream_);
         // M >= 8 unlocks hipBLASLt for B=8 DSpark verify, DSpark 3L drafter, and c=8..64 batching!
-        blaslt_min_m_ = 8;
+        blaslt_min_m_ = (mem_info_.gen == AmdGen::Unknown) ? 9 : 8;
         if (const char* ev = std::getenv("STRATA_HIPBLASLT_MIN_M")) {
             const int v = std::atoi(ev);
             if (v >= 1) blaslt_min_m_ = v;
         }
         // Fused zero-DRAM-write 2-launch INT8/FP16 WMMA Grouped-MoE beats unpack-once on both R9700 & Strix Halo
         // (10x less memory traffic, 300x fewer launches!). Keep unpack-once env-tunable via STRATA_HIPBLASLT_MOE_MIN_B.
-        blaslt_moe_min_b_ = 999999;
+        blaslt_moe_min_b_ = (mem_info_.gen == AmdGen::Unknown && blaslt_.ready()) ? 64 : 999999;
         if (const char* ev = std::getenv("STRATA_HIPBLASLT_MOE_MIN_B")) {
             const int v = std::atoi(ev);
             if (v >= 16) blaslt_moe_min_b_ = v;
@@ -966,6 +966,8 @@ public:
         const size_t n_dir = dir.size();
         expert_gpu_offset_.assign(n_dir, static_cast<size_t>(-1));
         expert_ram_bodies_.resize(n_dir);
+        expert_ram_ptr_.assign(n_dir, nullptr);
+        expert_ram_arena_.reset();
         expert_sf4_outer_.assign(n_dir, {1.0f, 1.0f});
 
         size_t vram_budget = 0;
@@ -1201,13 +1203,34 @@ public:
         }
         vram_experts_loaded_ = gpu_plan.size() + peer_gpu_plan.size();
         if (!ram_plan.empty()) {
+            size_t total_ram_aligned = 0;
+            std::vector<size_t> ram_offs(ram_plan.size(), 0);
+            for (size_t k = 0; k < ram_plan.size(); ++k) {
+                ram_offs[k] = total_ram_aligned;
+                total_ram_aligned += (dir[ram_plan[k]].body_bytes + 63u) & ~size_t(63u);
+            }
+            const bool use_pinned_arena = expert_ram_arena_.alloc(total_ram_aligned);
             if (model.kind == ModelSourceKind::Strata) {
-                for (uint16_t idx : ram_plan) {
-                    if (!model.rd.read_expert_body(idx, expert_ram_bodies_[idx], err)) return false;
-                    if ((dir[idx].gu_code_id == CODE_SF4 || dir[idx].dn_code_id == CODE_SF4) && expert_ram_bodies_[idx].size() >= 16) {
-                        float hdr[4];
-                        std::memcpy(hdr, expert_ram_bodies_[idx].data(), 16);
-                        expert_sf4_outer_[idx] = {hdr[0] / hdr[1], hdr[2] / hdr[3]};
+                std::vector<uint8_t> tmp;
+                for (size_t k = 0; k < ram_plan.size(); ++k) {
+                    const uint16_t idx = ram_plan[k];
+                    if (use_pinned_arena) {
+                        if (!model.rd.read_expert_body(idx, tmp, err)) return false;
+                        uint8_t* dst = expert_ram_arena_.base + ram_offs[k];
+                        std::memcpy(dst, tmp.data(), tmp.size());
+                        expert_ram_ptr_[idx] = dst;
+                        if ((dir[idx].gu_code_id == CODE_SF4 || dir[idx].dn_code_id == CODE_SF4) && tmp.size() >= 16) {
+                            float hdr[4];
+                            std::memcpy(hdr, dst, 16);
+                            expert_sf4_outer_[idx] = {hdr[0] / hdr[1], hdr[2] / hdr[3]};
+                        }
+                    } else {
+                        if (!model.rd.read_expert_body(idx, expert_ram_bodies_[idx], err)) return false;
+                        if ((dir[idx].gu_code_id == CODE_SF4 || dir[idx].dn_code_id == CODE_SF4) && expert_ram_bodies_[idx].size() >= 16) {
+                            float hdr[4];
+                            std::memcpy(hdr, expert_ram_bodies_[idx].data(), 16);
+                            expert_sf4_outer_[idx] = {hdr[0] / hdr[1], hdr[2] / hdr[3]};
+                        }
                     }
                 }
             } else {
@@ -1215,18 +1238,38 @@ public:
                     const uint16_t idx = ram_plan[k];
                     uint32_t dn_off = 0;
                     uint8_t gu_c = 0, dn_c = 0;
-                    if (!read_expert_for_hip(idx, expert_ram_bodies_[idx], dn_off, gu_c, dn_c, lerr)) {
-                        return false;
-                    }
-                    if ((gu_c == CODE_SF4 || dn_c == CODE_SF4) && expert_ram_bodies_[idx].size() >= 16) {
-                        float hdr[4];
-                        std::memcpy(hdr, expert_ram_bodies_[idx].data(), 16);
-                        expert_sf4_outer_[idx] = {hdr[0] / hdr[1], hdr[2] / hdr[3]};
+                    if (use_pinned_arena) {
+                        std::vector<uint8_t> tmp;
+                        if (!read_expert_for_hip(idx, tmp, dn_off, gu_c, dn_c, lerr)) return false;
+                        uint8_t* dst = expert_ram_arena_.base + ram_offs[k];
+                        std::memcpy(dst, tmp.data(), tmp.size());
+                        expert_ram_ptr_[idx] = dst;
+                        if ((gu_c == CODE_SF4 || dn_c == CODE_SF4) && tmp.size() >= 16) {
+                            float hdr[4];
+                            std::memcpy(hdr, dst, 16);
+                            expert_sf4_outer_[idx] = {hdr[0] / hdr[1], hdr[2] / hdr[3]};
+                        }
+                    } else {
+                        if (!read_expert_for_hip(idx, expert_ram_bodies_[idx], dn_off, gu_c, dn_c, lerr)) return false;
+                        if ((gu_c == CODE_SF4 || dn_c == CODE_SF4) && expert_ram_bodies_[idx].size() >= 16) {
+                            float hdr[4];
+                            std::memcpy(hdr, expert_ram_bodies_[idx].data(), 16);
+                            expert_sf4_outer_[idx] = {hdr[0] / hdr[1], hdr[2] / hdr[3]};
+                        }
                     }
                     return true;
                 }, err);
                 if (!ok) return false;
             }
+            const bool pin_ok = use_pinned_arena && expert_ram_arena_.pin();
+            size_t ram_mx8 = 0, ram_sf4 = 0;
+            for (uint16_t idx : ram_plan) {
+                if (dir[idx].gu_code_id == CODE_MX8 || dir[idx].dn_code_id == CODE_MX8) ++ram_mx8;
+                else if (dir[idx].gu_code_id == CODE_SF4 || dir[idx].dn_code_id == CODE_SF4) ++ram_sf4;
+            }
+            std::fprintf(stderr, "[ink-hip] Hybrid RAM arena: %zu VRAM, %zu RAM (%.2f GiB, mx8=%zu sf4=%zu, pinned=%d)",
+                         vram_experts_loaded_, ram_plan.size(),
+                         static_cast<double>(total_ram_aligned) / 1073741824.0, ram_mx8, ram_sf4, pin_ok ? 1 : 0);
         }
         ram_experts_loaded_ = ram_plan.size();
         if (model.kind == ModelSourceKind::Strata && vram_experts_loaded_ + ram_experts_loaded_ < n_dir && max_exp_bytes > 0) {
@@ -1360,7 +1403,7 @@ public:
 #endif
                     ;
                 if (tight_vram) {
-                    const int tight_chunk = (post_free < (1536ULL << 20)) ? 256 : 512;
+                    const int tight_chunk = (post_free < (1408ULL << 20)) ? 256 : 512;
                     if (guard_.max_prefill_chunk > tight_chunk) {
                         guard_.max_prefill_chunk = tight_chunk;
                         std::fprintf(stderr,
@@ -4119,8 +4162,8 @@ private:
                             int mi = eid_to_mx8[eid];
                             if (mi < 0) {
                                 const uint8_t* host_body = nullptr;
-                                if (!expert_ram_bodies_[dir_idx].empty()) {
-                                    host_body = expert_ram_bodies_[dir_idx].data();
+                                if (const uint8_t* rp = ram_body_ptr(dir_idx)) {
+                                    host_body = rp;
                                     hybrid_.prefetch_async(dir_idx, host_body, dir[dir_idx].body_bytes, false);
                                 } else if (cold_store_.is_open()) {
                                     int cslot = -1;
@@ -4153,8 +4196,8 @@ private:
                         int ji = eid_to_job[eid];
                         if (ji < 0) {
                             const uint8_t* host_body = nullptr;
-                            if (!expert_ram_bodies_[dir_idx].empty()) {
-                                host_body = expert_ram_bodies_[dir_idx].data();
+                            if (const uint8_t* rp = ram_body_ptr(dir_idx)) {
+                                    host_body = rp;
                                 hybrid_.prefetch_async(dir_idx, host_body, dir[dir_idx].body_bytes, is_core_repeat_candidate);
                             } else if (cold_store_.is_open()) {
                                 int cslot = -1;
@@ -4291,8 +4334,8 @@ private:
                         gpu_exps.push_back({eid, dir_idx, beg, m_e, dev_p, nullptr});
                     } else {
                         const uint8_t* hp = nullptr;
-                        if (!expert_ram_bodies_[dir_idx].empty()) {
-                            hp = expert_ram_bodies_[dir_idx].data();
+                        if (const uint8_t* rp = ram_body_ptr(dir_idx)) {
+                            hp = rp;
                         } else if (cold_store_.is_open()) {
                             int cslot = -1;
                             const uint8_t* cp = cold_store_.demand_wait(dir_idx, ip, cold_gen_, cslot);
@@ -4319,7 +4362,7 @@ private:
                     const auto& ent = dir[ae.dir_idx];
                     float sf4_w13 = expert_sf4_outer_[ae.dir_idx].first;
                     float sf4_w2  = expert_sf4_outer_[ae.dir_idx].second;
-                    if (ae.host_ptr && expert_ram_bodies_[ae.dir_idx].empty() &&
+                    if (ae.host_ptr && ram_body_ptr(ae.dir_idx) == nullptr &&
                         (ent.gu_code_id == CODE_SF4 || ent.dn_code_id == CODE_SF4)) {
                         float hdr[4];
                         std::memcpy(hdr, ae.host_ptr, 16);
@@ -5453,7 +5496,52 @@ private:
     std::vector<size_t> expert_gpu_offset_;
     std::vector<strata::artifact::StrataExpertEntry> adj_dir_;
     std::vector<uint8_t> expert_native_gguf_;
+    struct PinnedRamArena {
+        uint8_t* base = nullptr;
+        size_t   bytes = 0;
+        bool     pinned = false;
+        ~PinnedRamArena() { reset(); }
+        void reset() noexcept {
+            if (base) {
+                if (pinned) (void)hipHostUnregister(base);
+#ifdef _WIN32
+                _aligned_free(base);
+#else
+                std::free(base);
+#endif
+                base = nullptr;
+                bytes = 0;
+                pinned = false;
+            }
+        }
+        bool alloc(size_t n) noexcept {
+            reset();
+            if (n == 0) return true;
+            const size_t sz = (n + 4095u) & ~size_t(4095u);
+#ifdef _WIN32
+            base = static_cast<uint8_t*>(_aligned_malloc(sz, 4096));
+#else
+            if (posix_memalign(reinterpret_cast<void**>(&base), 4096, sz) != 0) base = nullptr;
+#endif
+            if (!base) return false;
+            bytes = sz;
+            return true;
+        }
+        bool pin() noexcept {
+            if (!base || bytes == 0 || pinned) return pinned;
+            pinned = (hipHostRegister(base, bytes, hipHostRegisterPortable) == hipSuccess);
+            if (!pinned) (void)hipGetLastError();
+            return pinned;
+        }
+    };
+    PinnedRamArena expert_ram_arena_;
+    std::vector<uint8_t*> expert_ram_ptr_;
     std::vector<std::vector<uint8_t>> expert_ram_bodies_;
+    const uint8_t* ram_body_ptr(size_t idx) const noexcept {
+        if (idx < expert_ram_ptr_.size() && expert_ram_ptr_[idx]) return expert_ram_ptr_[idx];
+        if (idx < expert_ram_bodies_.size() && !expert_ram_bodies_[idx].empty()) return expert_ram_bodies_[idx].data();
+        return nullptr;
+    }
     InkColdStore cold_store_;
     uint64_t cold_gen_ = 1;
     std::vector<std::pair<float, float>> expert_sf4_outer_;

@@ -22,6 +22,9 @@
 #include <mutex>
 #include <thread>
 #include <vector>
+#ifdef __linux__
+#include <sched.h>
+#endif
 
 namespace strata::inkling2::hip {
 
@@ -44,8 +47,18 @@ public:
 
     void init(int num_threads = 0) {
         shutdown();
-        const int hw = static_cast<int>(std::thread::hardware_concurrency());
-        int nt = (num_threads > 0) ? num_threads : std::max(2, std::min(24, hw > 4 ? (hw / 2) : hw));
+        int hw = static_cast<int>(std::thread::hardware_concurrency());
+#ifdef __linux__
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+            const int aff = CPU_COUNT(&mask);
+            if (aff > 0) hw = aff;
+        }
+#endif
+        const int phys_est = (hw > 4) ? (hw / 2) : hw;
+        const int auto_nt = (phys_est >= 8) ? (phys_est - 2) : phys_est;
+        int nt = (num_threads > 0) ? num_threads : std::max(2, std::min(24, auto_nt));
         n_threads_ = std::max(1, nt);
         stop_.store(false, std::memory_order_release);
         gen_.store(0, std::memory_order_release);

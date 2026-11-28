@@ -53,6 +53,11 @@ public:
     bool init(bool is_uma, strata::hip_uma::AmdGen gen) noexcept {
         release();
         if (gen == strata::hip_uma::AmdGen::Rdna2 || gen == strata::hip_uma::AmdGen::Unknown) {
+#if defined(STRATA_HIP_GFX906) || !defined(_WIN32)
+            bool rb_en = (gen == strata::hip_uma::AmdGen::Unknown);
+            if (const char* env = std::getenv("STRATA_HIPBLASLT")) rb_en = (std::atoi(env) != 0);
+            if (rb_en && init_rocblas()) return true;
+#endif
             return false;
         }
         // Default ON for RDNA4 (gfx120x, tuned ROCm 7 Tensile BF16->FP32); default OFF for RDNA3/3.5
@@ -135,10 +140,20 @@ public:
             strata::hip_uma::alloc_gpu_buffer(dc, 64u * 64u * 4u, is_uma) == hipSuccess) {
             (void)hipMemsetAsync(da.dev_ptr, 0, da.bytes, stream);
             (void)hipMemsetAsync(db.dev_ptr, 0, db.bytes, stream);
-            (void)gemm_bf16_f32(reinterpret_cast<const uint16_t*>(da.dev_ptr),
-                                reinterpret_cast<const uint16_t*>(db.dev_ptr),
-                                reinterpret_cast<float*>(dc.dev_ptr),
-                                64, 64, 64, stream, 1.0f);
+            if (use_rocblas_) {
+                rb_bf16_ok_ = gemm_bf16_f32(reinterpret_cast<const uint16_t*>(da.dev_ptr),
+                                            reinterpret_cast<const uint16_t*>(db.dev_ptr),
+                                            reinterpret_cast<float*>(dc.dev_ptr),
+                                            64, 64, 64, stream, 1.0f);
+                (void)gemm_f16_f32(da.dev_ptr, db.dev_ptr,
+                                   reinterpret_cast<float*>(dc.dev_ptr),
+                                   64, 64, 64, stream, 1.0f);
+            } else {
+                (void)gemm_bf16_f32(reinterpret_cast<const uint16_t*>(da.dev_ptr),
+                                    reinterpret_cast<const uint16_t*>(db.dev_ptr),
+                                    reinterpret_cast<float*>(dc.dev_ptr),
+                                    64, 64, 64, stream, 1.0f);
+            }
             (void)hipStreamSynchronize(stream);
         }
         strata::hip_uma::free_gpu_buffer(da);
@@ -151,6 +166,23 @@ public:
                  const void* W_nk, const void* X_mk, void* Y_mn,
                  int M, int N, int K, hipStream_t stream, float alpha = 1.0f) noexcept {
         if (!ready_ || M <= 0 || N <= 0 || K <= 0) return false;
+        if (use_rocblas_) {
+            if (in_type == kTypeBF16 && !rb_bf16_ok_) return false;
+            const int rb_in  = (in_type == kTypeF16) ? 150 : (in_type == kTypeBF16 ? 168 : 151);
+            const int rb_out = (out_type == kTypeF32) ? 151 : (out_type == kTypeF16 ? 150 : 168);
+            if (fn_rb_set_stream_(rb_handle_, stream) != 0) return false;
+            const float beta = 0.0f;
+            const int32_t st = fn_rb_gemm_ex_(
+                rb_handle_, 112 /*rocblas_operation_transpose*/, 111 /*rocblas_operation_none*/,
+                N, M, K, &alpha,
+                W_nk, rb_in, K,
+                X_mk, rb_in, K,
+                &beta,
+                Y_mn, rb_out, N,
+                Y_mn, rb_out, N,
+                151 /*rocblas_datatype_f32_r*/, 0 /*standard*/, 0, 0);
+            return st == 0;
+        }
         const PlanKey key{in_type, out_type, M, N, K};
         auto it = cache_.find(key);
         if (it == cache_.end()) {
@@ -212,6 +244,17 @@ public:
 #endif
             lib_ = nullptr;
         }
+        if (rb_handle_ && fn_rb_destroy_) { fn_rb_destroy_(rb_handle_); rb_handle_ = nullptr; }
+        if (rb_lib_) {
+#ifdef _WIN32
+            FreeLibrary(static_cast<HMODULE>(rb_lib_));
+#else
+            dlclose(rb_lib_);
+#endif
+            rb_lib_ = nullptr;
+        }
+        use_rocblas_ = false;
+        rb_bf16_ok_ = true;
         ready_ = false;
     }
 
@@ -306,6 +349,51 @@ private:
     FnPrefSet     fn_pref_set_     = nullptr;
     FnGetHeur     fn_get_heur_     = nullptr;
     FnMatmul      fn_matmul_       = nullptr;
+
+    // Dynamic librocblas.so.4 fallback for Vega 20 (gfx906) / non-hipBLASLt ROCm builds
+    using FnRbCreate    = int32_t (*)(void**);
+    using FnRbDestroy   = int32_t (*)(void*);
+    using FnRbSetStream = int32_t (*)(void*, hipStream_t);
+    using FnRbGemmEx    = int32_t (*)(void*, int, int, int, int, int,
+                                      const void*, const void*, int, int,
+                                      const void*, int, int, const void*,
+                                      const void*, int, int, void*, int, int,
+                                      int, int, int32_t, uint32_t);
+    void* rb_lib_ = nullptr;
+    void* rb_handle_ = nullptr;
+    bool use_rocblas_ = false;
+    bool rb_bf16_ok_ = true;
+    FnRbCreate    fn_rb_create_     = nullptr;
+    FnRbDestroy   fn_rb_destroy_    = nullptr;
+    FnRbSetStream fn_rb_set_stream_ = nullptr;
+    FnRbGemmEx    fn_rb_gemm_ex_    = nullptr;
+
+    bool init_rocblas() noexcept {
+#ifdef _WIN32
+        return false;
+#else
+        rb_lib_ = dlopen("librocblas.so.4", RTLD_LAZY | RTLD_LOCAL);
+        if (!rb_lib_) rb_lib_ = dlopen("librocblas.so", RTLD_LAZY | RTLD_LOCAL);
+        if (!rb_lib_) return false;
+        fn_rb_create_     = reinterpret_cast<FnRbCreate>(dlsym(rb_lib_, "rocblas_create_handle"));
+        fn_rb_destroy_    = reinterpret_cast<FnRbDestroy>(dlsym(rb_lib_, "rocblas_destroy_handle"));
+        fn_rb_set_stream_ = reinterpret_cast<FnRbSetStream>(dlsym(rb_lib_, "rocblas_set_stream"));
+        fn_rb_gemm_ex_    = reinterpret_cast<FnRbGemmEx>(dlsym(rb_lib_, "rocblas_gemm_ex"));
+        if (!fn_rb_create_ || !fn_rb_destroy_ || !fn_rb_set_stream_ || !fn_rb_gemm_ex_) {
+            dlclose(rb_lib_); rb_lib_ = nullptr;
+            return false;
+        }
+        if (fn_rb_create_(&rb_handle_) != 0 || !rb_handle_) {
+            dlclose(rb_lib_); rb_lib_ = nullptr;
+            return false;
+        }
+        rb_bf16_ok_ = true;
+        if (const char* ev = std::getenv("STRATA_ROCBLAS_BF16")) rb_bf16_ok_ = (std::atoi(ev) != 0);
+        use_rocblas_ = true;
+        ready_ = true;
+        return true;
+#endif
+    }
 };
 
 }  // namespace strata::inkling2::hip

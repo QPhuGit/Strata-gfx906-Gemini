@@ -4,7 +4,11 @@
 # MIT License - Copyright (c) 2026 Niko1221 and the Strata contributors.
 
 if(NOT DEFINED STRATA_HIP_ARCHS OR "${STRATA_HIP_ARCHS}" STREQUAL "")
-  set(STRATA_HIP_ARCHS "gfx1200;gfx1201;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1170;gfx1171;gfx1172;gfx1250;gfx1030;gfx1031;gfx1032")
+  if(STRATA_HIP_GFX906)
+    set(STRATA_HIP_ARCHS "gfx906")
+  else()
+    set(STRATA_HIP_ARCHS "gfx1200;gfx1201;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1170;gfx1171;gfx1172;gfx1250;gfx1030;gfx1031;gfx1032")
+  endif()
 endif()
 
 # Locate hipcc / AMD clang++ if not already configured by top-level hip_backend.cmake
@@ -41,6 +45,9 @@ set(_ink_hip_inc
 )
 
 set(_ink_hip_extra_flags "")
+if(STRATA_HIP_GFX906)
+  list(APPEND _ink_hip_extra_flags "-DSTRATA_HIP_GFX906=1")
+endif()
 set(_ink_rocm_root "")
 if(DEFINED STRATA_ROCM_PATH AND NOT "${STRATA_ROCM_PATH}" STREQUAL "")
   set(_ink_rocm_root "${STRATA_ROCM_PATH}")
@@ -114,3 +121,38 @@ endif()
 
 target_compile_definitions(strata-inkling PRIVATE INKLING_ENABLE_HIP=1)
 target_link_libraries(strata-inkling PRIVATE strata_inkling_hip)
+
+# Standalone HIP Parity & Microbenchmark Suite (ink_hip_test)
+if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_test.hip.cpp")
+  set(_ink_hip_test_src "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_test.hip.cpp")
+  set(_ink_hip_test_obj "${CMAKE_CURRENT_BINARY_DIR}/ink_hip_test${CMAKE_CXX_OUTPUT_EXTENSION}")
+  add_custom_command(
+    OUTPUT "${_ink_hip_test_obj}"
+    COMMAND "${STRATA_HIP_CXX}" -x hip -c -O3 -std=c++20
+            ${_ink_hip_arch_flags}
+            ${_ink_hip_extra_flags}
+            ${_ink_hip_inc}
+            -DINKLING_ENABLE_HIP=1
+            -Wall -Wextra -Wno-unused-function -Wno-unused-result
+            "${_ink_hip_test_src}" -o "${_ink_hip_test_obj}"
+    DEPENDS "${_ink_hip_test_src}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_common.hip.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_codecs.hip.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_ops.hip.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../../include/strata/hip_uma_guard.hpp"
+    COMMENT "Compiling ink_hip_test parity & microbenchmark suite (${STRATA_HIP_ARCHS})"
+    VERBATIM
+  )
+  add_executable(ink_hip_test "${_ink_hip_test_obj}")
+  set_target_properties(ink_hip_test PROPERTIES LINKER_LANGUAGE CXX)
+  if(DEFINED STRATA_HIP_RUNTIME_LIB AND NOT "${STRATA_HIP_RUNTIME_LIB}" STREQUAL "")
+    target_link_libraries(ink_hip_test PRIVATE "${STRATA_HIP_RUNTIME_LIB}")
+  elseif(TARGET hip::host)
+    target_link_libraries(ink_hip_test PRIVATE hip::host)
+  elseif(_ink_amdhip64)
+    target_link_libraries(ink_hip_test PRIVATE "${_ink_amdhip64}")
+  endif()
+  if(UNIX)
+    target_link_libraries(ink_hip_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+  endif()
+endif()
