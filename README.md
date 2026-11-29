@@ -4,6 +4,7 @@
 >
 > - **Parity Verified (`100% PASS`):** `22/22` CTest parity suite (`20/20` Qwen GPU + AVX2 + `ink_host_sk_test` + `ink_hip_gguf_types_test`), `ink_hip_test OVERALL: PASS`, `--selfcheck --verify-hash PASS`, and `DFlash 2` `--spec-check` (`RESULT: identical`, `max|dlogit| = 0`).
 > - **Inkling-2-Mini Highlights (`gfx906` 150W, `FP16 KV`):** `GSQ-RCO IQ3_S` `359.4 ppts` prefill (`5.58x`) / `41.3 tok/s` plain / **`43.5 tok/s` (`45.4` peak)** with `DFlash 2`; `SQ-15` `358.4 ppts` (`4.42x`) / `44.9 tok/s` plain / **`46.6 tok/s` (`46.9` peak)** with `DFlash 2`; `SQ-20` Hybrid `368.2 ppts` (`2.90x`) / `14.6–16.8 tps` (`3.17x`).
+> - **Qwen3.8-Flash-Next Highlights (`strata 0.1.70`, `IQ3_S`, `--kv int8`):** Up to **`41.5 tok/s`** chat decode / **`45.7 tok/s`** agent decode / **`596.4 tok/s`** 16K prefill; GPU `IQ3_S` `1.61x` (`m=1`) & `IQ3_XXS` `2.00x`; CPU AVX2 `IQ3_S/IQ4_NL` `1.74x` & `Q4_K/Q5_1` `1.22x` p90.
 > - **Full Build Guide, ISA Audit & Benchmarks:** See [**`docs/GFX906_OPTIMIZATION.md`**](docs/GFX906_OPTIMIZATION.md).
 > - *Optimization engineering & ISA analysis developed with **Gemini Argon and Neon**.*
 
