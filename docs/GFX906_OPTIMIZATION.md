@@ -27,6 +27,7 @@ cmake -S engine -B build-gfx906-0.2.23 -G Ninja \
   -DSTRATA_BUILD_TESTS=ON
 
 ninja -C build-gfx906-0.2.23 -j8 strata strata-device strata-inkling ink_hip_test ink_hip_gguf_types_test ink_host_sk_test
+```
 
 ## Parity Verification (`100% PASS`)
 
