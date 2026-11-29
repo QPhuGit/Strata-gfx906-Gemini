@@ -1,3 +1,14 @@
+> **General AMD HIP & Vega 20 (`gfx906`) Unified Build — Strata v0.2.23 (`strata 0.1.70` + `strata-inkling 0.1.70`)**
+>
+> This fork extends upstream **Strata v0.2.23** with general AMD HIP & `gfx906` (Radeon Pro VII / Radeon VII / Instinct MI50 16 GB & 32 GB / MI60) Wave64 DLOPS, dynamic `librocblas` Tensile FP16 MoE prefill, `DFlash 2` Wave64 speculative decoding, pinned hybrid RAM DMA, hoisted GSQ-RCO (`IQ3_S` / `IQ4_NL` / `Q2_0`) `fdot2` kernels, and NUMA-aware AVX2 host optimizations — **with zero 16 GB / MI50 hardcoding, automatic GPU/ISA rollback, and strict 100% Bitwise Parity / 0% Quality Degradation**.
+>
+> - **Parity Verified (`100% PASS`):** `22/22` CTest parity suite (`20/20` Qwen GPU + AVX2 + `ink_host_sk_test` + `ink_hip_gguf_types_test`), `ink_hip_test OVERALL: PASS`, `--selfcheck --verify-hash PASS`, and `DFlash 2` `--spec-check` (`RESULT: identical`, `max|dlogit| = 0`).
+> - **Inkling-2-Mini Highlights (`gfx906` 150W, `FP16 KV`):** `GSQ-RCO IQ3_S` `359.4 ppts` prefill (`5.58x`) / `41.3 tok/s` plain / **`43.5 tok/s` (`45.4` peak)** with `DFlash 2`; `SQ-15` `358.4 ppts` (`4.42x`) / `44.9 tok/s` plain / **`46.6 tok/s` (`46.9` peak)** with `DFlash 2`; `SQ-20` Hybrid `368.2 ppts` (`2.90x`) / `14.6–16.8 tps` (`3.17x`).
+> - **Full Build Guide, ISA Audit & Benchmarks:** See [**`docs/GFX906_OPTIMIZATION.md`**](docs/GFX906_OPTIMIZATION.md).
+> - *Optimization engineering & ISA analysis developed with **Gemini Argon and Neon**.*
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
