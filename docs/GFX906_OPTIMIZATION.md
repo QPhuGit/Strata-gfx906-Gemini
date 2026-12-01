@@ -141,6 +141,18 @@ With `strata::core::ink_auto_chunk` (automatic `chunk=2048`, `SWA KV ring=3072` 
 
 ---
 
+
+#### End-to-End `strata_bench` on AMD Instinct MI50 32 GB (`Qwen3.8-Flash-Next IQ3_S`, `strata 0.1.70`, `--kv int8`, `--kv-resident 16384`, `13,248` VRAM expert slots = `25.25 GiB`, `94–95.6%` hit rate, 150 W)
+
+| Metric (`--runs 3`, median / range) | `[A]` Strict Parity (`PROMPT_F16=0`) | `[B]` `PROMPT_F16=1` (No Table) | `[C]` `PROMPT_F16=1` + 85-Sol Table | Gain (`[C]` vs `[A]` / `[B]`) |
+| --- | --- | --- | --- | --- |
+| **Chat Decode** | **`47.00 tok/s`** (`42.2–53.5`) | `45.50 tok/s` (`39.6–52.8`) | `45.20 tok/s` (`40.2–52.1`) | **+28.4% vs 16 GB** (`36.60 -> 47.00`) |
+| **Chat TTFT** | `0.70 s` (`0.66–0.78`) | `0.71 s` (`0.65–0.78`) | **`0.69 s`** (`0.66–0.82`) | **-2.8% vs `[B]` / -25.8% vs 16 GB** |
+| **4K Prompt** | `450.60 tok/s` (`8.97 s`) | **`573.50 tok/s`** (`7.05 s`) | `569.50 tok/s` (`7.10 s`) | **+26.4% vs `[A]`** |
+| **16K Prompt** | `482.20 tok/s` (`33.36 s`) | `625.40 tok/s` (`25.74 s`) | **`628.10 tok/s`** (`630.1` peak, `25.63 s`) | **+30.3% vs `[A]` / +0.4% vs `[B]`** |
+| **Agent Turn TTFT** | `7.21 s` (`4.10–13.34`) | `6.26 s` (`3.57–11.34`) | **`5.86 s`** (`3.33–10.89`) | **-18.7% vs `[A]` / -6.4% vs `[B]`** (`5,873 tuned_launches, 0 fallbacks`) |
+| **Agent Decode** | `46.40 tok/s` (`42.7–52.5`) | **`46.80 tok/s`** (`40.0–50.7`) | `44.00 tok/s` *(use `--vram-reserve-mib 640`)* | **+19.7% vs 16 GB** |
+
 ## Recommended System Tuning & Runtime Flags (Linux / Dual-Socket NUMA)
 
 - **PCIe MaxPayload 256B:** Add `pci=pcie_bus_perf` to `GRUB_CMDLINE_LINUX_DEFAULT` (`11.3 -> 12.5 GB/s` on PCIe 3.0 x16).
