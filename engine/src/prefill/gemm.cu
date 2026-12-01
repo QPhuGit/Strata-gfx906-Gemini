@@ -73,6 +73,9 @@
 #include "rocblas_tuning.hpp"
 #include "strata/core/amd_community.hpp"
 #include <hip/hip_runtime_api.h>
+#ifndef ROCBLAS_BETA_FEATURES_API
+#define ROCBLAS_BETA_FEATURES_API
+#endif
 #include <rocblas/rocblas.h>
 #include <filesystem>
 #include <map>
@@ -695,6 +698,13 @@ std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
     }
     // rocBLAS loads its kernel library on the first product through a handle; a solution-index call before that
     // fails (rocblas_status_internal_error) although the index is valid.  One tiny default product opens it.
+    (void) rocblas_set_pointer_mode(state->handle, rocblas_pointer_mode_host);
+    {
+        rocblas_int preload_cnt = 0;
+        (void) rocblas_gemm_ex_get_solutions_by_type(
+            state->handle, rocblas_datatype_f16_r, rocblas_datatype_f16_r,
+            rocblas_datatype_f32_r, 0, nullptr, &preload_cnt);
+    }
     {
         uint16_t* tiny = nullptr;
         if (hipMalloc(&tiny, 4 * 64 * 64 * 2) == hipSuccess) {
