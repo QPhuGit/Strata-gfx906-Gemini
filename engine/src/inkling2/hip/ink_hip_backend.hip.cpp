@@ -6483,6 +6483,25 @@ private:
                         kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
                         aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
                 }
+            } else if (is_contiguous_single_slot && B >= 32 && !exact_rows_ && c_.head_dim == 128 &&
+                       (mem_info_.gen == AmdGen::Rdna2 || mem_info_.gen == AmdGen::Unknown) &&
+                       !(std::getenv("STRATA_HIP_PREFILL_ATTN_FDOT2") && std::getenv("STRATA_HIP_PREFILL_ATTN_FDOT2")[0] == '0')) {
+                // General Non-WMMA Tiled GQA FlashAttention-2 Prefill (BQ=32, BKV=16, 8.5 KB LDS, v_dot2_f32_f16 + v_fma_mix_f32)
+                const dim3 fgrid(c_.n_head, (B + 31) / 32);
+                if (is_fp8) {
+                    k3_flash_swa_gqa_prefill_fdot2<true><<<fgrid, 256, 0, stream_>>>(
+                        q, gatea, rbias, sinks, batch.slot_ids[0], batch.pos[0],
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                        reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                        aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                } else {
+                    k3_flash_swa_gqa_prefill_fdot2<false><<<fgrid, 256, 0, stream_>>>(
+                        q, gatea, rbias, sinks, batch.slot_ids[0], batch.pos[0],
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                        aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                }
             } else if (B <= 4 || exact_rows_) {   // #6671: the one-token kernel for every verify row
                 // 2-Stage FlashDecoding Split-KV (96 blocks x 8 waves = 768 waves at B=1 -> saturates ALL CUs!)
                 float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);

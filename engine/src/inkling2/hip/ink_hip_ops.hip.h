@@ -2099,6 +2099,206 @@ __global__ void __launch_bounds__(32) k3_flash_splitkv_reduce(
 // Total LDS = 27.0 KB (< 32 KB -> 2 WG/CU!). Guarded #if INK_HAS_WMMA (zero WMMA emitted on RDNA2!).
 // Grid: (n_q_heads, (M + 63) / 64), Block: 128 (4 waves -> 16 Q rows per wave)
 // =================================================================================================
+
+// General Non-WMMA Tiled GQA FlashAttention-2 Prefill (gfx906 / CDNA / RDNA2; B >= 32 contiguous single-slot):
+// BQ = 32 queries x BKV = 16 keys per 256-thread CTA (8.5 KB LDS -> up to 4 blk/CU, 32x less HBM2 K/V traffic!):
+//   - Q*K^T: 8x fdot2_f32 (v_dot2_f32_f16, 2x rate) + 3-step 8-lane DPP/ds_swizzle reduce (0 ds_bpermute)
+//   - P*V:   FP32 softmax weights x FP16 V via fmaf() -> native 1-cycle v_fma_mix_f32 (exact FP32 accumulation)
+//   - Online softmax rescales O once per 16 keys (16x fewer rescalings), exact sink_logit / rel_bias / gate_attn.
+template <bool FP8_KV>
+__global__ void __launch_bounds__(256) k3_flash_swa_gqa_prefill_fdot2(
+    const float* __restrict__ Q,            // [M, n_q_heads, 128]
+    const float* __restrict__ gate_attn,    // nullptr or [M, n_q_heads, 128]
+    const float* __restrict__ rel_bias,     // nullptr or [M, n_q_heads, max_rel]
+    const float* __restrict__ sink_logit,   // nullptr or [M, n_q_heads]
+    int slot, int base_pos,
+    const int32_t* __restrict__ page_table, // [max_slots, max_pages_per_slot]
+    int max_pages_per_slot,
+    const void* __restrict__ k_pool,        // [n_phys_pages, 64, n_kv_heads, 128]
+    const void* __restrict__ v_pool,        // [n_phys_pages, 64, n_kv_heads, 128]
+    const float* __restrict__ k_scales,     // nullptr or [n_phys_pages, 64]
+    const float* __restrict__ v_scales,     // nullptr or [n_phys_pages, 64]
+    float* __restrict__ O_out,              // [M, n_q_heads, 128]
+    int M, int n_q_heads, int n_kv_heads, int swa_window, int swa_ring, int max_rel) {
+    constexpr int BKV = 16;
+    constexpr int KV_STRIDE = 136; // 128 + 8 pad halves (272 B: 16-byte aligned, bank-conflict free)
+    __shared__ __align__(16) half_t sK[BKV * KV_STRIDE];
+    __shared__ __align__(16) half_t sV[BKV * KV_STRIDE];
+
+    const int tid = threadIdx.x;
+    const int qi  = tid >> 3;        // 0..31 query within tile
+    const int gl  = tid & 7;         // 0..7  lane within 8-lane query group
+    const int d0  = gl * 16;         // 16 dims per thread across 8 lanes = 128
+    const int qh  = blockIdx.x;
+    const int m0  = blockIdx.y * 32;
+    if (qh >= n_q_heads || m0 >= M) return;
+
+    const int m = m0 + qi;
+    const bool valid_q = (m < M);
+    const int kvh = qh / (n_q_heads / n_kv_heads);
+    const int cur_pos = base_pos + m;
+    const int q_k_start = (swa_window > 0 && cur_pos >= swa_window) ? (cur_pos - swa_window + 1) : 0;
+
+    const int blk_m_cnt   = (M - m0 < 32) ? (M - m0) : 32;
+    const int blk_pos_min = base_pos + m0;
+    const int blk_pos_max = base_pos + m0 + blk_m_cnt - 1;
+    const int blk_k_start = (swa_window > 0 && blk_pos_min >= swa_window) ? (blk_pos_min - swa_window + 1) : 0;
+    const int blk_k_end   = blk_pos_max;
+
+    uint4 qh0 = make_uint4(0, 0, 0, 0), qh1 = make_uint4(0, 0, 0, 0);
+    if (valid_q) {
+        const float scale = rsqrtf(128.0f);
+        const float* qp = Q + (static_cast<size_t>(m) * n_q_heads + qh) * 128 + d0;
+        const float4 q0 = *reinterpret_cast<const float4*>(qp);
+        const float4 q1 = *reinterpret_cast<const float4*>(qp + 4);
+        const float4 q2 = *reinterpret_cast<const float4*>(qp + 8);
+        const float4 q3 = *reinterpret_cast<const float4*>(qp + 12);
+        qh0 = make_uint4(h2_pack(q0.x * scale, q0.y * scale), h2_pack(q0.z * scale, q0.w * scale),
+                         h2_pack(q1.x * scale, q1.y * scale), h2_pack(q1.z * scale, q1.w * scale));
+        qh1 = make_uint4(h2_pack(q2.x * scale, q2.y * scale), h2_pack(q2.z * scale, q2.w * scale),
+                         h2_pack(q3.x * scale, q3.y * scale), h2_pack(q3.z * scale, q3.w * scale));
+    }
+
+    float max_l   = (valid_q && sink_logit) ? sink_logit[static_cast<size_t>(m) * n_q_heads + qh] : -1e30f;
+    float sum_exp = (valid_q && sink_logit) ? 1.0f : 0.0f;
+    float o[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) o[i] = 0.0f;
+
+    const int elems = n_kv_heads * 128;
+    const int32_t* pt_row = page_table + static_cast<size_t>(slot) * max_pages_per_slot;
+    const float* rb_row = (valid_q && rel_bias)
+        ? (rel_bias + (static_cast<size_t>(m) * n_q_heads + qh) * max_rel) : nullptr;
+
+    // Cooperative K/V tile loader mapping: 16 rows x 16 groups of 8 dims = 256 threads
+    const int ld_j = tid >> 4;        // 0..15
+    const int ld_d = (tid & 15) * 8;  // 0, 8, ..., 120
+    const int kv_ld_off = kvh * 128 + ld_d;
+
+    for (int kt = blk_k_start; kt <= blk_k_end; kt += BKV) {
+        const int kp_ld = kt + ld_j;
+        if (kp_ld <= blk_k_end) {
+            const int ring_p = (swa_window > 0) ? (kp_ld % swa_ring) : kp_ld;
+            const int phys = pt_row[ring_p >> 6];
+            const size_t tok_base = static_cast<size_t>(phys) * 64 + (ring_p & 63);
+            const size_t base = tok_base * elems + kv_ld_off;
+            if constexpr (FP8_KV) {
+                const float ks = k_scales ? k_scales[tok_base] : 1.0f;
+                const float vs = v_scales ? v_scales[tok_base] : 1.0f;
+                const uint2 kw = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(k_pool) + base);
+                const uint2 vw = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(v_pool) + base);
+                auto fp8_u32_to_u2 = [](uint32_t w, float sc) -> uint2 {
+                    return make_uint2(
+                        h2_pack(e4m3fn_to_f32(static_cast<uint8_t>(w & 0xFFu)) * sc,
+                                e4m3fn_to_f32(static_cast<uint8_t>((w >> 8) & 0xFFu)) * sc),
+                        h2_pack(e4m3fn_to_f32(static_cast<uint8_t>((w >> 16) & 0xFFu)) * sc,
+                                e4m3fn_to_f32(static_cast<uint8_t>(w >> 24)) * sc));
+                };
+                const uint2 k0 = fp8_u32_to_u2(kw.x, ks), k1 = fp8_u32_to_u2(kw.y, ks);
+                const uint2 v0 = fp8_u32_to_u2(vw.x, vs), v1 = fp8_u32_to_u2(vw.y, vs);
+                *reinterpret_cast<uint4*>(&sK[ld_j * KV_STRIDE + ld_d]) = make_uint4(k0.x, k0.y, k1.x, k1.y);
+                *reinterpret_cast<uint4*>(&sV[ld_j * KV_STRIDE + ld_d]) = make_uint4(v0.x, v0.y, v1.x, v1.y);
+            } else {
+                *reinterpret_cast<uint4*>(&sK[ld_j * KV_STRIDE + ld_d]) =
+                    *reinterpret_cast<const uint4*>(static_cast<const half_t*>(k_pool) + base);
+                *reinterpret_cast<uint4*>(&sV[ld_j * KV_STRIDE + ld_d]) =
+                    *reinterpret_cast<const uint4*>(static_cast<const half_t*>(v_pool) + base);
+            }
+        }
+        __syncthreads();
+
+        if (valid_q) {
+            const int tile_len = (blk_k_end - kt + 1 < BKV) ? (blk_k_end - kt + 1) : BKV;
+            float sc[BKV];
+            float tile_max = max_l;
+#pragma unroll
+            for (int j = 0; j < BKV; ++j) {
+                const int kp = kt + j;
+                if (j < tile_len && kp <= cur_pos && kp >= q_k_start) {
+                    const uint4 kh0 = *reinterpret_cast<const uint4*>(&sK[j * KV_STRIDE + d0]);
+                    const uint4 kh1 = *reinterpret_cast<const uint4*>(&sK[j * KV_STRIDE + d0 + 8]);
+                    float dot = fdot2_f32(qh0.x, kh0.x, 0.0f);
+                    dot = fdot2_f32(qh0.y, kh0.y, dot);
+                    dot = fdot2_f32(qh0.z, kh0.z, dot);
+                    dot = fdot2_f32(qh0.w, kh0.w, dot);
+                    dot = fdot2_f32(qh1.x, kh1.x, dot);
+                    dot = fdot2_f32(qh1.y, kh1.y, dot);
+                    dot = fdot2_f32(qh1.z, kh1.z, dot);
+                    dot = fdot2_f32(qh1.w, kh1.w, dot);
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                    dot += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dot), 0xB1, 0xf, 0xf, false));
+                    dot += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, dot), 0x4E, 0xf, 0xf, false));
+                    dot += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, dot), 0x101F));
+#else
+                    dot += __shfl_xor(dot, 1, 32);
+                    dot += __shfl_xor(dot, 2, 32);
+                    dot += __shfl_xor(dot, 4, 32);
+#endif
+                    const int dist = cur_pos - kp;
+                    if (rb_row && dist < max_rel) dot += rb_row[dist];
+                    sc[j] = dot;
+                    tile_max = fmaxf(tile_max, dot);
+                } else {
+                    sc[j] = -1e30f;
+                }
+            }
+
+            if (tile_max > -1e29f) {
+                const float alpha = (max_l > -1e29f) ? __expf(max_l - tile_max) : 0.0f;
+                sum_exp *= alpha;
+#pragma unroll
+                for (int i = 0; i < 16; ++i) o[i] *= alpha;
+                max_l = tile_max;
+
+#pragma unroll
+                for (int j = 0; j < BKV; ++j) {
+                    if (sc[j] > -1e29f) {
+                        const float pv = __expf(sc[j] - tile_max);
+                        sum_exp += pv;
+                        const uint4 vh0 = *reinterpret_cast<const uint4*>(&sV[j * KV_STRIDE + d0]);
+                        const uint4 vh1 = *reinterpret_cast<const uint4*>(&sV[j * KV_STRIDE + d0 + 8]);
+                        const half_t* h0 = reinterpret_cast<const half_t*>(&vh0);
+                        const half_t* h1 = reinterpret_cast<const half_t*>(&vh1);
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            o[i]     = fmaf(pv, static_cast<float>(h0[i]), o[i]);
+                            o[8 + i] = fmaf(pv, static_cast<float>(h1[i]), o[8 + i]);
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!valid_q) return;
+    const float inv_s = 1.0f / fmaxf(sum_exp, 1e-30f);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) o[i] *= inv_s;
+
+    if (gate_attn != nullptr) {
+        const float* gp = gate_attn + (static_cast<size_t>(m) * n_q_heads + qh) * 128 + d0;
+        const float4 g0 = *reinterpret_cast<const float4*>(gp);
+        const float4 g1 = *reinterpret_cast<const float4*>(gp + 4);
+        const float4 g2 = *reinterpret_cast<const float4*>(gp + 8);
+        const float4 g3 = *reinterpret_cast<const float4*>(gp + 12);
+        o[0]  *= 1.0f / (1.0f + __expf(-g0.x)); o[1]  *= 1.0f / (1.0f + __expf(-g0.y));
+        o[2]  *= 1.0f / (1.0f + __expf(-g0.z)); o[3]  *= 1.0f / (1.0f + __expf(-g0.w));
+        o[4]  *= 1.0f / (1.0f + __expf(-g1.x)); o[5]  *= 1.0f / (1.0f + __expf(-g1.y));
+        o[6]  *= 1.0f / (1.0f + __expf(-g1.z)); o[7]  *= 1.0f / (1.0f + __expf(-g1.w));
+        o[8]  *= 1.0f / (1.0f + __expf(-g2.x)); o[9]  *= 1.0f / (1.0f + __expf(-g2.y));
+        o[10] *= 1.0f / (1.0f + __expf(-g2.z)); o[11] *= 1.0f / (1.0f + __expf(-g2.w));
+        o[12] *= 1.0f / (1.0f + __expf(-g3.x)); o[13] *= 1.0f / (1.0f + __expf(-g3.y));
+        o[14] *= 1.0f / (1.0f + __expf(-g3.z)); o[15] *= 1.0f / (1.0f + __expf(-g3.w));
+    }
+
+    float* op = O_out + (static_cast<size_t>(m) * n_q_heads + qh) * 128 + d0;
+    *reinterpret_cast<float4*>(op)      = make_float4(o[0],  o[1],  o[2],  o[3]);
+    *reinterpret_cast<float4*>(op + 4)  = make_float4(o[4],  o[5],  o[6],  o[7]);
+    *reinterpret_cast<float4*>(op + 8)  = make_float4(o[8],  o[9],  o[10], o[11]);
+    *reinterpret_cast<float4*>(op + 12) = make_float4(o[12], o[13], o[14], o[15]);
+}
+
 template <bool FP8_KV>
 __global__ void __launch_bounds__(128) k3_flash_swa_gqa_prefill_wmma(
     const float* __restrict__ Q,            // [M, n_q_heads, 128]
