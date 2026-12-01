@@ -1,9 +1,9 @@
-# Strata-gfx906-Argon: General AMD HIP & Vega 20 (`gfx906`) + AVX2 Optimization Guide
+# Strata-gfx906-Gemini: General AMD HIP & Vega 20 (`gfx906`) + AVX2 Optimization Guide
 
-> **Upstream Base:** Strata `v0.2.23` (`strata 0.1.70` + `strata-inkling 0.1.70`)
-> **Optimization Authors:** Gemini Argon and Neon
-> **Target Hardware:** General AMD HIP GPUs with dedicated Vega 20 (`gfx906`: Radeon Pro VII / Radeon VII / Instinct MI50 16 GB & 32 GB / MI60) Wave64 DLOPS + x86_64 AVX2-only CPUs (e.g., Dual Intel Xeon E5-2673 v4 Broadwell-EP)
-> **Quality Guarantee:** **Zero Quality Degradation / 100% Bitwise Parity** — verified with `22/22` CTest parity suites (`0 failures`), `ink_hip_test`, `--selfcheck --verify-hash`, and `DFlash 2` `--spec-check` (`RESULT: identical`, `max|dlogit| = 0`).
+> - **Upstream Base:** Strata `v0.2.23` (`strata 0.1.70` + `strata-inkling 0.1.70`)
+> - **Optimization Authors:** Gemini Argon and Neon
+> - **Target Hardware:** General AMD HIP GPUs with dedicated Vega 20 (`gfx906`: Radeon Pro VII / Radeon VII / Instinct MI50 16 GB & 32 GB / MI60) Wave64 DLOPS + x86_64 AVX2-only CPUs (e.g., Dual Intel Xeon E5-2673 v4 Broadwell-EP)
+> - **Quality Guarantee:** **Zero Quality Degradation / 100% Bitwise Parity** — verified with `22/22` CTest parity suites (`0 failures`), `ink_hip_test`, `--selfcheck --verify-hash`, and `DFlash 2` `--spec-check` (`RESULT: identical`, `max|dlogit| = 0`).
 
 ---
 
@@ -88,6 +88,21 @@ Verified **`100% tests passed, 0 tests failed out of 22`**:
 | `IQ3_S.gguf` `moe_w13` (LDS codebooks + `v_cvt_f16_u16`, `B=1` / `B=8`) | `10.17` / `79.09 ms` | **`6.73` / `50.68 ms`** (`84 VGPR, 0 spill`) | **-33.8% (`B=1`) / -35.9% (`B=8`)** |
 | `k_bf16_gemv1_mr` (`qkvrg + wo_post` exact verify, `B=4` / `B=8`) | `14.54` / `26.54 ms` | **`11.49` / `20.90 ms`** (`max\|dlogit\|=0`) | **-21.0% / -21.3%** |
 | `k_bf16_fdot2_tiled64` (`M >= 16`, short prompt `B=26` trunk) | `102.3 ms` | **`44.6 ms` (`583 tok/s`)** | **2.29x faster (bit-identical)** |
+
+
+### 1B. Inkling-2-Mini on AMD Instinct MI50 32 GB (150 W, `gfx906:sramecc+:xnack-`, Auto `chunk=2048`, `100% VRAM`, `FP16 KV`)
+
+With `strata::core::ink_auto_chunk` (automatic `chunk=2048`, `SWA KV ring=3072` on high-VRAM cards; safely keeps `512`/`256` on 16 GB/12 GB/hybrid cards; `--chunk N` always overrides) and Part A dynamic `librocblas.so.5`/`.so.4` HSS autotuning (`STRATA_ROCBLAS_AUTOTUNE=2` / `STRATA_ROCBLAS_TUNING`, `fallbacks=0`, `rollbacks=0`, `--spec-check max|dlogit|=0`):
+
+| Model (`100% VRAM`, `FP16 KV`, 18 Threads Node 1) | Prefill 1K (`chunk=512 -> auto 2048`) | Prefill 4K (`chunk=512 -> auto 2048`) | `--bench` Decode (1K / 4K) | Real-Text Decode (`--draft off` / **`DFlash 2`**) |
+| --- | --- | --- | --- | --- |
+| **`SQ-20.strata`** (`19.35 GB`, `KLD=0.00000`, `14.1 GiB` free) | `369.8 ->` **`462.5 ppts`** (`2.21s`, **+25.1%**) | `323.3 ->` **`464.1 ppts`** (`8.83s`, **+43.6%**) *(`--chunk 4096`: **`508.4 ppts`**, `8.06s`, **+57.3%**)* | `46.3` / `43.1 tps` | **`51.4 tok/s`** / **`55.1 tok/s` (`67.4` JSON peak)** |
+| **`SQ-15.strata`** (`14.35 GB`, `18.4 GiB` free) | `371.9 ->` **`464.2 ppts`** (`2.21s`, **+24.8%**) | `325.5 ->` **`465.1 ppts`** (`8.81s`, **+42.9%**) | `41.6` / `38.9 tps` | **`45.8 tok/s`** / **`47.6 tok/s`** |
+| **`GSQ-RCO IQ3_S.gguf`** (`11.43 GB`, `21.3 GiB` free, `3072/3072`) | `375.2 ->` **`463.1 ppts`** (`2.21s`, **+23.4%**) | `324.7 ->` **`463.8 ppts`** (`8.83s`, **+42.8%**) | `38.7` / `36.5 tps` | **`42.3 tok/s`** / **`44.7 tok/s` (`46.7` peak)** |
+
+#### Optional Part A rocBLAS HSS Autotune Environment Variables (`ink_hip_blaslt.hpp`)
+- `STRATA_ROCBLAS_AUTOTUNE=2` + `STRATA_ROCBLAS_TUNING=<file.txt>`: Eagerly sweeps `rocblas_gemm_ex_get_solutions` for MoE HSS shapes (`W13 2304x2304`, `W2 2304x1152`), validates every candidate with 4-layer verification (`rel_l2 <= 1e-4`, 4 KiB canary guard bands, `NaN/Inf`, odd-token check, `min_gain >= 1.05`), and writes an atomic `STRATA_ROCBLAS_TUNING_V1` cache locked to GPU arch + `sramecc` + full rocBLAS version string.
+- `STRATA_ROCBLAS_TUNING=<file.txt>` (+ optional `STRATA_ROCBLAS_VERBOSE=1`): Loads verified solution indices at runtime (`0` overhead bypass when unset, automatic 3-refusal / hard-error rollback to `algo=0`, works seamlessly with both `librocblas.so.5` and `librocblas.so.4`).
 
 ### 2. Qwen3.8-Flash-Next (`strata 0.1.70`, `IQ3_S`, `--kv int8`, `--kv-resident 6144`, `--pcie-frac 0.2`, `STRATA_ROUTE_TAIL_SKIP=0`)
 
