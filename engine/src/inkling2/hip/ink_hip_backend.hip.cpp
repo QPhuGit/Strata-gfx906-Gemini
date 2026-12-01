@@ -23,6 +23,7 @@
 #include "ink_hip_strixhalo_megakernel.hip.h"
 #include "ink_hip_df2.hip.h"
 #include "strata/hip_uma_guard.hpp"
+#include "strata/core/ink_chunk.hpp"
 #include "strata/inkling2/inkling2_loop.hpp"
 #include "strata/platform/cgroup_mem.hpp"
 #include "strata/platform/commit.hpp"
@@ -1785,7 +1786,7 @@ public:
 
         // 4. Initialize GPU Paged KV pools & 48-Visit ShortConv BF16 pools
         const int kv_dim = c_.n_kv * c_.head_dim;
-        const int max_swa_pages = (swa_ring_ + kKvPageTokens - 1) / kKvPageTokens;
+        int max_swa_pages = (swa_ring_ + kKvPageTokens - 1) / kKvPageTokens;
         const int max_glob_pages = (max_ctx_ + kKvPageTokens - 1) / kKvPageTokens;
 
         // Post-load VRAM check (#6613 / #6621): auto-select FP8_E4M3 KV & cap max_prefill_chunk when remaining VRAM
@@ -1825,6 +1826,27 @@ public:
                         std::fprintf(stderr,
                                      "[ink-hip] Capped max_prefill_chunk=%d (post-load free=%.0f MiB) to avoid batch scratch VRAM spike\n",
                                      tight_chunk, post_free / 1048576.0);
+                    }
+                } else if (opts.chunk_auto && hip_eff_chunk_ == 0 && !mem_info_.is_uma && !r9700_ && !halo_ &&
+                           vram_experts_loaded_ >= n_dir) {
+                    const char* env_ring_post = std::getenv("STRATA_INK_SWA_RING");
+                    if (!(env_ring_post && *env_ring_post)) {
+                        const double post_free_mib = static_cast<double>(post_free) / 1048576.0;
+                        const double kv_grow_mib   = static_cast<double>(fp16_kv_need) / 1048576.0;
+                        const int auto_ch = std::min(guard_.max_prefill_chunk,
+                                                     strata::core::ink_auto_chunk(post_free_mib, max_slots_, kv_grow_mib));
+                        if (auto_ch > opts.chunk) {
+                            const int win = std::max(1, c_.swa_win);
+                            const int ctx_cap = (std::max(max_ctx_, win) + kKvPageTokens - 1) / kKvPageTokens * kKvPageTokens;
+                            const int new_ring = ((win + auto_ch) + kKvPageTokens - 1) / kKvPageTokens * kKvPageTokens;
+                            swa_ring_ = std::max(win, std::min(new_ring, ctx_cap));
+                            swa_span_cap_ = (swa_ring_ > win && swa_ring_ < ctx_cap) ? (swa_ring_ - win) : 0;
+                            max_swa_pages = (swa_ring_ + kKvPageTokens - 1) / kKvPageTokens;
+                            hip_eff_chunk_ = auto_ch;
+                            std::fprintf(stderr,
+                                         "[ink-hip] Auto-selected prefill chunk=%d (post-load free=%.0f MiB, SWA KV ring=%d, span cap=%d, slots=%d; --chunk N overrides)\n",
+                                         hip_eff_chunk_, post_free_mib, swa_ring_, swa_span_cap_, max_slots_);
+                        }
                     }
                 }
             }
