@@ -100,6 +100,14 @@ With `strata::core::ink_auto_chunk` (automatic `chunk=2048`, `SWA KV ring=3072` 
 | **`SQ-15.strata`** (`14.35 GB`, `18.4 GiB` free) | `371.9 ->` **`464.2 ppts`** (`2.21s`, **+24.8%**) | `325.5 ->` **`465.1 ppts`** (`8.81s`, **+42.9%**) | `41.6` / `38.9 tps` | **`45.8 tok/s`** / **`47.6 tok/s`** |
 | **`GSQ-RCO IQ3_S.gguf`** (`11.43 GB`, `21.3 GiB` free, `3072/3072`) | `375.2 ->` **`463.1 ppts`** (`2.21s`, **+23.4%**) | `324.7 ->` **`463.8 ppts`** (`8.83s`, **+42.8%**) | `38.7` / `36.5 tps` | **`42.3 tok/s`** / **`44.7 tok/s` (`46.7` peak)** |
 
+
+#### Part B1 & B2 Verified Breakthroughs on MI50 32 GB (150 W)
+- **Part B1 — General Non-WMMA Tiled GQA FlashAttention-2 Prefill (`k3_flash_swa_gqa_prefill_fdot2`):** `73 VGPR, 0 spill, 8.5 KB LDS` (`128 v_dot2_f32_f16`, `256 v_fma_mix_f32`, `0 ds_bpermute_b32`, `32x` less HBM2 K/V traffic). Cuts 4K Attention **`3.00x`** (`2,400 -> 802 ms`) with **`64/64` exact greedy token parity** after a 520-token prompt (`--spec-check max|dlogit|=0`):
+  - **`SQ-20.strata`:** **`567.1 ppts`** @ 4K (`7.22s`, **+75.4%** vs `323.3 ppts` baseline), **`551.0 ppts`** @ 8K (`14.87s`), and **`633.1 ppts`** @ 4K with `--chunk 4096` (`6.47s`, **+95.8%**!).
+  - **`SQ-15.strata`:** **`568.7 ppts`** @ 4K (`7.20s`, **+74.7%**), **`552.5 ppts`** @ 8K (`14.83s`).
+  - **`GSQ-RCO IQ3_S.gguf`:** **`567.8 ppts`** @ 4K (`7.21s`, **+74.9%**), **`551.9 ppts`** @ 8K (`14.84s`).
+- **Part B2 — Qwen `strata 0.1.70` `tune_rocblas` & `STRATA_ROCBLAS_TUNING` (`STRATA_HIP_GFX906`):** Unlocked `STRATA_ROCBLAS_AVAILABLE=1`, `tune_rocblas`, and `hip_prefill_rocblas_gemm` (`HIPBLAS_V2` for ROCm 6.x). Calibrated **`85/112`** MI50 32 GB `rocBLAS 4.1.2` FP16-out shapes (`T = 256..32768`) achieving **`1.05x` up to `3.81x`** per-GEMM speedups (opt-in via `STRATA_HIP_PROMPT_F16=1 STRATA_ROCBLAS_TUNING=<file>`).
+
 #### Optional Part A rocBLAS HSS Autotune Environment Variables (`ink_hip_blaslt.hpp`)
 - `STRATA_ROCBLAS_AUTOTUNE=2` + `STRATA_ROCBLAS_TUNING=<file.txt>`: Eagerly sweeps `rocblas_gemm_ex_get_solutions` for MoE HSS shapes (`W13 2304x2304`, `W2 2304x1152`), validates every candidate with 4-layer verification (`rel_l2 <= 1e-4`, 4 KiB canary guard bands, `NaN/Inf`, odd-token check, `min_gain >= 1.05`), and writes an atomic `STRATA_ROCBLAS_TUNING_V1` cache locked to GPU arch + `sramecc` + full rocBLAS version string.
 - `STRATA_ROCBLAS_TUNING=<file.txt>` (+ optional `STRATA_ROCBLAS_VERBOSE=1`): Loads verified solution indices at runtime (`0` overhead bypass when unset, automatic 3-refusal / hard-error rollback to `algo=0`, works seamlessly with both `librocblas.so.5` and `librocblas.so.4`).
