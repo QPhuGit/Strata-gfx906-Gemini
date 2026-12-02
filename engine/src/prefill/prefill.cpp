@@ -1058,6 +1058,12 @@ inline bool gr_unfused() {
     return v;
 }
 
+// Opt-in STRATA_HC_MIX_H16=1: keep FP16-out up rows packed when m.f16_io is active and read halves directly in gr_mix_r_h16 (bitwise identical).
+inline bool hc_mix_h16() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_HC_MIX_H16"); return e && e[0] == '1'; }();
+    return v;
+}
+
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 // STRATA_PF_ALLOC_TRACE=1 (diagnostic, no behaviour change; round 0216): the free-memory figure (cudaMemGetInfo) around the prompt path's
@@ -5152,13 +5158,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                            m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
                     }
                 }
-                if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
+                const bool h16_skip = m.f16_io && hc_mix_h16() && !gr_unfused();
+                if (!upmixed) {
+                    m.gemm.set_f16_no_widen(h16_skip);
+                    if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) {
+                        m.gemm.set_f16_no_widen(false);
+                        return false;
+                    }
+                    m.gemm.set_f16_no_widen(false);
+                }
                 pt.mark(kPfHcInj, cs);
                 if (!hcd && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
                 pt.mark(kPfHcMix, cs);
                 if (upmixed) {
                 } else if (gr_unfused()) {
                     gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
+                } else if (h16_skip) {
+                    gr_mix_r_h16(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
+                                 m.mixed_bf_lo);
                 } else {
                     gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
                              m.mixed_bf_lo);

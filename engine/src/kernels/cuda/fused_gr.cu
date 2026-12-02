@@ -1,4 +1,5 @@
 // src/kernels/cuda/fused_gr.cu - see include/strata/kernels/fused_gr.hpp.
+#include "strata/kernels/fence.cuh"
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -275,7 +276,7 @@ static_assert(2 * 16 == 32, "two up blocks per q8_1 group");
 template <int BLOCKS_PER_Q8 = 2>
 __device__ __forceinline__ void gr_q8_tail_n(const GrMulti& m, int d0) {
     __shared__ int last;
-    __threadfence();
+    STRATA_FENCE_RELEASE();
     __syncthreads();
     if (threadIdx.x == 0) {
         unsigned* c = m.a[0].q8_cnt + d0 / 32;
@@ -284,7 +285,7 @@ __device__ __forceinline__ void gr_q8_tail_n(const GrMulti& m, int d0) {
     }
     __syncthreads();
     if (!last) return;
-    __threadfence();
+    STRATA_FENCE_ACQUIRE();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (warp >= m.T) return;
     const int c0 = (d0 / 32) * 32;
@@ -4942,7 +4943,7 @@ __device__ __forceinline__ bool grid_sync(unsigned* bar, unsigned long long tick
     if (threadIdx.x == 0) {
         int ab = 0;
         const unsigned gen = __hip_atomic_load(&bar[32], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-        __threadfence();
+        STRATA_FENCE_RELEASE();
         const unsigned arrived = __hip_atomic_fetch_add(&bar[0], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
         if (arrived == NB - 1) {
             __hip_atomic_store(&bar[0], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -4963,7 +4964,7 @@ __device__ __forceinline__ bool grid_sync(unsigned* bar, unsigned long long tick
         s_abort = ab;
     }
     __syncthreads();
-    __threadfence();
+    STRATA_FENCE_ACQUIRE();
     return s_abort == 0;
 #endif
 }

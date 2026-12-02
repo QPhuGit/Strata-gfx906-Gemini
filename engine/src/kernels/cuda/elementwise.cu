@@ -1,4 +1,5 @@
 // src/kernels/cuda/elementwise.cu - P2.S5's glue kernels.  See the header for why each exists.
+#include "strata/kernels/fence.cuh"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/dp4a.hpp"
 
@@ -207,17 +208,17 @@ void silu_inplace(float* x, int64_t n, void* stream) {
 /// memory stays in the GPU's L2 until the stream is synchronized - the host never saw the ring (tests/hip/handoff:
 /// 0 of 100 rings seen without a sync; volatile, a system-scope atomic store or a fence after the store: 100 of 100).
 __global__ void doorbell_ring_kernel(uint32_t* seq) {
-    __threadfence_system();
+    STRATA_FENCE_SYSTEM_RELEASE();
     *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
 #if defined(__HIPCC__)  // #697: HIP only; on RDNA4 the volatile store alone can sit in L2 until the stream syncs
-    __threadfence_system();
+    STRATA_FENCE_SYSTEM_RELEASE();
 #endif
 }
 
 __global__ void doorbell_wait_kernel(const volatile uint32_t* flag, const volatile uint32_t* seq) {
     const uint32_t want = *seq;
     while (*flag != want) strata_spin_pause();
-    __threadfence_system();
+    STRATA_FENCE_SYSTEM_RELEASE();
 }
 
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) {
@@ -243,7 +244,7 @@ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const vol
     if (threadIdx.x == 0) {
         if (wait_flag != nullptr) {   // 143-amdk: the wait_flag_ge launch folded in
             while (*wait_flag < wait_value) strata_spin_pause();
-            __threadfence_system();
+            STRATA_FENCE_SYSTEM_RELEASE();
         }
         int h = 0;
         const int c = *count;
@@ -316,12 +317,12 @@ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32
         ids_out[threadIdx.x] = ids[threadIdx.x];
         if (w_out != nullptr) w_out[threadIdx.x] = w[threadIdx.x];
     }
-    __threadfence_system();
+    STRATA_FENCE_SYSTEM_RELEASE();
     __syncthreads();
     if (threadIdx.x == 0) {
         *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
 #if defined(__HIPCC__)  // #697: HIP only; on RDNA4 the volatile store alone can sit in L2 until the stream syncs
-        __threadfence_system();
+        STRATA_FENCE_SYSTEM_RELEASE();
 #endif
     }
 }
@@ -337,15 +338,15 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
     }
     if (__syncthreads_or(any_miss)) {
         for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
-        __threadfence_system();
+        STRATA_FENCE_SYSTEM_RELEASE();
     } else if ((int) threadIdx.x < k) {
-        __threadfence_system();
+        STRATA_FENCE_SYSTEM_RELEASE();
     }
     __syncthreads();
     if (threadIdx.x == 0) {
         *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
 #if defined(__HIPCC__)  // #697: HIP only; on RDNA4 the volatile store alone can sit in L2 until the stream syncs
-        __threadfence_system();
+        STRATA_FENCE_SYSTEM_RELEASE();
 #endif
     }
 }
@@ -357,12 +358,12 @@ __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const
                                               float* w_out, uint32_t* seq, uint32_t value) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
     if ((int) threadIdx.x < k) { ids_out[threadIdx.x] = ids[threadIdx.x]; w_out[threadIdx.x] = w[threadIdx.x]; }
-    __threadfence_system();
+    STRATA_FENCE_SYSTEM_RELEASE();
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence_system();
+        STRATA_FENCE_SYSTEM_RELEASE();
         *(volatile uint32_t*) seq = value;
-        __threadfence_system();
+        STRATA_FENCE_SYSTEM_RELEASE();
     }
 }
 
