@@ -160,6 +160,36 @@ With `strata::core::ink_auto_chunk` (automatic `chunk=2048`, `SWA KV ring=3072` 
 - **16K Prompt (exact same corpus):** `628.10 ->` **`661.00 tok/s`** (`661.5` peak, `24.35 s`, **+5.2%** vs `[C]` / **+37.1%** vs `[A]`).
 - **Agent Turn TTFT:** `5.86 ->` **`5.36 s`** (**-8.5%** vs `[C]` / **-25.6%** vs `[A]`; `2.13 s` Turn 0).
 
+
+#### Wave 2 Bitwise-Exact Port Verified on MI50 32 GB (`[E]` = Wave 1 + `exp_blob` SGPR/`global_load` + `v_perm` `nib_mask` + `STRATA_GR_UP_OCC=1` + `STRATA_MMVQ_XLDS=4` + `STRATA_MMVQ_Q6X4=1`, `28/28` CTest Bitwise Parity PASS)
+- **ISA Audit (`iq_kernels.cu`):** `0 flat_load_` across all expert kernels (`41–457` `global_load_` instructions per `native_gu_fused_kernel`, fully decoupled from LDS `lgkmcnt` waits; `100%` bitwise identical).
+- **Chat Decode (identical corpus):** `46.30 ->` **`48.60 tok/s`** (**+5.0%** vs Wave 1 `[D]`, **+7.5%** vs pre-Wave 1 `[C]`, **+3.4%** vs `[A] f32`, **+32.8%** vs 16 GB Radeon Pro VII `36.60 tok/s`).
+- **Chat TTFT (identical corpus):** `0.68 ->` **`0.67 s`** (**-1.2%** vs `[D]`, **-5.0%** vs `[A]`, **-28.0%** vs 16 GB `0.93 s`).
+- **4K & 16K Prompt (identical corpus):** **`605.50 tok/s`** @ 4K (`6.68 s`, **+34.4%** vs `[A]`) and **`660.70 tok/s`** @ 16K (`24.36 s`, **+37.0%** vs `[A]`).
+- **Agent Turn TTFT / Decode:** **`5.36 s`** Agent Turn TTFT (**-25.6%** vs `[A]`), **`61.10 tok/s`** Agent Decode *(note: `repo_docs` corpus hash changed after storing new benchmark logs)*.
+- **Strict Parity Gate:** **`28/28` applicable CTest Bitwise Parity tests PASS** with `STRATA_GR_UP_OCC=1 STRATA_MMVQ_XLDS=8 STRATA_MMVQ_Q6X4=8 STRATA_MULTI_BLOCK_ARGMAX=1` enabled simultaneously (zero rounding-only regressions).
+
+---
+
+## Credits, Applied Repositories & Attribution
+
+This branch (`gfx906-opt-0.2.23`) combines original `gfx906` / Broadwell-EP engineering with carefully audited, **100% Bitwise-Exact (`0 ULP` / `0%` degradation)** ports from the following repositories and upstream contributions:
+
+1. **Upstream Strata (`https://github.com/Niko1221/Strata`, tag `v0.2.23`, `strata 0.1.70`, `strata-inkling 0.1.70`):**
+   - Base inference engine, `strata/core/ink_chunk.hpp` (`strata::core::ink_auto_chunk` VRAM-aware chunking policy), `terminal/tools/hip/tune_rocblas.cpp`, `engine/tests/hip/prefill_rocblas_gemm.cpp`, `terminal/tools/strata_bench.py`, and upstream **PR `#5033`** (by `freapsy`, commits `3a8815b4` and `63a105f7`: `address_space(1)` global expert loads, `v_perm` `nib_mask`, `STRATA_GR_UP_OCC`, `STRATA_MMVQ_XLDS`, `STRATA_MMVQ_Q6X4`).
+2. **Strata-gfx906-Gemini (`git@github.com:QPhuGit/Strata-gfx906-Gemini`, original optimizations in this repository):**
+   - **Inkling-2-Mini (`strata-inkling 0.1.70`):** Non-WMMA tiled `v_dot2_f32_f16` + `v_fma_mix_f32` FlashAttention-2 prefill (`k3_flash_swa_gqa_prefill_fdot2`, `3.00x` faster 4K attention, `567–633 ppts` @ 4K, `551 ppts` @ 8K, `64/64` long-prompt parity), VRAM-aware `ink_auto_chunk` (`auto chunk=2048`), Part A dynamic `librocblas.so.5`/`.so.4` runtime HSS autotuner (`STRATA_ROCBLAS_AUTOTUNE` / `STRATA_ROCBLAS_TUNING_V1` with 4-layer verification & automatic rollback), Wave64 `DFlash 2` (`67.4 tok/s` JSON peak on MI50 32 GB), native lossless `GGUF_RAW` `IQ3_S.gguf` (`3072/3072` experts + LDS codebook `v_cvt_f16_u16`), `PinnedRamArena`, and `k_bf16_fdot2_tiled64`.
+   - **Qwen3.8-Flash-Next (`strata 0.1.70`):** `gfx906_dlops.hpp` (`sdot4`/`udot4`/`v_med3_i32`/`v_perm_b32`/`gfx906_sign_nz`/`readfirstlane`), `native_bf16.cu` `49 -> 0` VGPR spill fix, `IQ3_S` `native_gu_fused_kernel` `195 -> 128 VGPR` (2 blocks/CU, `0` spill), `i8_expert.cuh` `v_perm_b32`, **`ROCm/rocBLAS#1529` preload fix** (`rocblas_gemm_ex_get_solutions_by_type` in `engine/src/prefill/gemm.cu` fixing silent `rel_l2 = 21.7` failures on ROCm 6.x / rocBLAS 4.x), `STRATA_HIP_GFX906` CMake enablement of `tune_rocblas` & `hip_prefill_rocblas_gemm` (`HIPBLAS_V2`), and Xeon Broadwell-EP CPU AVX2 cold-expert optimizations (`iq_avx2_rows.inl`, `kq_avx2.cpp`, `native_expert.cpp`, `pool.cpp`).
+3. **Harrison Boyd's `gfx906` Strata Fork (`https://github.com/hboyd2003/Strata`, tag `v0.2.22+0.6-gfx906`, author: Harrison Boyd / `hboyd2003`):**
+   - Selectively cherry-picked **100% Bitwise-Exact** improvements adapted cleanly to `v0.2.23`:
+     - `perf/gfx906-adapter-correct`: `fence.cuh` one-sided `RELEASE`/`ACQUIRE`/`SYSTEM_RELEASE` fences (avoiding CU L1 invalidation), 32-lane logical warp `__any_sync`/`__all_sync` in `strata_hip.h`, and device-scope `hipEventReleaseToDevice` fork/join events in `verify.cpp`.
+     - `perf/gfx906-dpp-shfl`: Centralized compile-time constant DPP / `ds_swizzle` xor-shuffles (`STRATA_GFX906_DPP_SHFL=1`) in `strata_hip.h`.
+     - `perf/gfx906-argmax`: Multi-block LM head `argmax_rows` & `row_top_prob_split` (`STRATA_MULTI_BLOCK_ARGMAX=1`) unlocked for `STRATA_HIP_GFX906`.
+     - `perf/gfx906-pf-rocblas-h16`: Bit-exact `STRATA_HC_MIX_H16=1` (`set_f16_no_widen` + `gr_mix_r_h16`, additionally safety-gated with `m.f16_io` in Gemini so `PROMPT_F16=0` can never misread FP32 buffers).
+     - `perf/gfx906-pr5033` *(upstream PR `#5033` / `freapsy` adaptation)*: `exp_blob()` `address_space(1)` global loads (fused with Gemini's `readfirstlane` SGPR pointer promotion), `nib_mask()` `v_perm_b32`, `STRATA_GR_UP_OCC=1` (`gr_up_occ_kernel` + `gr_up_cm_kernel<2..4>`), `STRATA_MMVQ_XLDS`, and `STRATA_MMVQ_Q6X4`.
+     - Commit `6d969bc90`: `strata_kernels_cpu` linker fix in `engine/cmake/strata_gpu_engine.cmake` for `strata-load`, `strata-concurrent`, and `strata-overlap`.
+   - **Intentionally Excluded (Policy Enforcement):** Rounding-only / non-bitwise or driver-dependent paths from `perf/gfx906-steddyman` (ported from `steddyman/Strata` `ca498662`), `STRATA_MMVQ_IACC`, `perf/gfx906-prompt-attn`, `perf/gfx906-kv-grow`, and `serve/dynamic-yarn` were intentionally **not** merged to uphold strict **`100% Bitwise Parity (28/28 CTest) & 0% Degradation`** and maximum `amdgpu` stability.
+
 ## Recommended System Tuning & Runtime Flags (Linux / Dual-Socket NUMA)
 
 - **PCIe MaxPayload 256B:** Add `pci=pcie_bus_perf` to `GRUB_CMDLINE_LINUX_DEFAULT` (`11.3 -> 12.5 GB/s` on PCIe 3.0 x16).
