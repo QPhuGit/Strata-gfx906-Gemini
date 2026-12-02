@@ -153,6 +153,13 @@ With `strata::core::ink_auto_chunk` (automatic `chunk=2048`, `SWA KV ring=3072` 
 | **Agent Turn TTFT** | `7.21 s` (`4.10–13.34`) | `6.26 s` (`3.57–11.34`) | **`5.86 s`** (`3.33–10.89`) | **-18.7% vs `[A]` / -6.4% vs `[B]`** (`5,873 tuned_launches, 0 fallbacks`) |
 | **Agent Decode** | `46.40 tok/s` (`42.7–52.5`) | **`46.80 tok/s`** (`40.0–50.7`) | `44.00 tok/s` *(use `--vram-reserve-mib 640`)* | **+19.7% vs 16 GB** |
 
+
+#### Wave 1 Port Verified on MI50 32 GB (`[D]` = `#2` HIP Adapter Fences/Events/32-lane Votes + `#3` Centralized DPP Shuffles + `#4` `STRATA_MULTI_BLOCK_ARGMAX=1` + `#5b` `STRATA_HC_MIX_H16=1` + `--vram-reserve-mib 640`, `22/22` CTest Parity PASS)
+- **Chat Decode:** **`46.30 tok/s`** (`54.0` peak, **+2.4%** vs `[C]`, zero `< 512 MiB` ROCm paging warnings with `1,152 MiB` post-cache free, `13,152` VRAM slots, `95.0–95.8%` hit rate) | **Chat TTFT:** **`0.68 s`** (`0.64 s` min).
+- **4K Prompt (exact same corpus):** `569.50 ->` **`608.90 tok/s`** (`614.2` peak, `6.65 s`, **+6.9%** vs `[C]` / **+35.1%** vs `[A]`).
+- **16K Prompt (exact same corpus):** `628.10 ->` **`661.00 tok/s`** (`661.5` peak, `24.35 s`, **+5.2%** vs `[C]` / **+37.1%** vs `[A]`).
+- **Agent Turn TTFT:** `5.86 ->` **`5.36 s`** (**-8.5%** vs `[C]` / **-25.6%** vs `[A]`; `2.13 s` Turn 0).
+
 ## Recommended System Tuning & Runtime Flags (Linux / Dual-Socket NUMA)
 
 - **PCIe MaxPayload 256B:** Add `pci=pcie_bus_perf` to `GRUB_CMDLINE_LINUX_DEFAULT` (`11.3 -> 12.5 GB/s` on PCIe 3.0 x16).
