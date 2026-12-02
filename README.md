@@ -1,3 +1,4 @@
+> - **Docker Hub (`qphu/strata-gfx906-gemini`) & Manual Build Guide:** Ready-to-run ROCm 6.1.2 image shipping both `strata` (Qwen) & `strata-inkling` (Inkling-2-Mini) — see [`docs/DOCKER_GFX906.md`](docs/DOCKER_GFX906.md) & `tools/docker/gfx906/`.
 > **General AMD HIP & Vega 20 (`gfx906`) Unified Build — Strata v0.2.23 (`strata 0.1.70` + `strata-inkling 0.1.70`)**
 >
 > This fork extends upstream **Strata v0.2.23** with general AMD HIP & `gfx906` (Radeon Pro VII / Radeon VII / Instinct MI50 16 GB & 32 GB / MI60) Wave64 DLOPS, dynamic `librocblas` Tensile FP16 MoE prefill, `DFlash 2` Wave64 speculative decoding, pinned hybrid RAM DMA, hoisted GSQ-RCO (`IQ3_S` / `IQ4_NL` / `Q2_0`) `fdot2` kernels, and NUMA-aware AVX2 host optimizations — **with zero 16 GB / MI50 hardcoding, automatic GPU/ISA rollback, and strict 100% Bitwise Parity / 0% Quality Degradation**.
