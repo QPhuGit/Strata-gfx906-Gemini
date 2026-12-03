@@ -114,12 +114,14 @@ RUN set -e; \
         SEEDS="${SEEDS} $dep"; \
       done; \
     done; \
-    for f in "$ROCM_PATH/lib/rocblas/library/"*gfx906*; do \
-      [ -f "$f" ] && cp "$f" /out/rocm/lib/rocblas/library/; \
+    for f in "$ROCM_PATH/lib/rocblas/library/"*; do \
+      bn="$(basename "$f")"; \
+      case "$bn" in \
+        *gfx906*) [ -f "$f" ] && cp "$f" /out/rocm/lib/rocblas/library/ ;; \
+        *gfx*) ;; \
+        *) [ -f "$f" ] && cp "$f" /out/rocm/lib/rocblas/library/ ;; \
+      esac; \
     done; \
-    if [ -f "$ROCM_PATH/lib/rocblas/library/TensileLibrary.dat" ]; then \
-      cp "$ROCM_PATH/lib/rocblas/library/TensileLibrary.dat" /out/rocm/lib/rocblas/library/; \
-    fi; \
     du -sh /out/rocm/lib /out/rocm/lib/rocblas/library /out/bin
 
 # ---- Stage 2: ultra-slim Ubuntu 22.04 runtime (~2.5-3.5 GB disk, ~1 GB compressed!)
