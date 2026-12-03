@@ -1,6 +1,3 @@
-> - **Docker Hub (`qphu/strata-gfx906-gemini`) & Manual Build Guide:** Ready-to-run ROCm 6.1.2 image shipping both `strata` (Qwen) & `strata-inkling` (Inkling-2-Mini) — see [`docs/DOCKER_GFX906.md`](docs/DOCKER_GFX906.md) & `tools/docker/gfx906/`.
-> **General AMD HIP & Vega 20 (`gfx906`) Unified Build — Strata v0.2.23 (`strata 0.1.70` + `strata-inkling 0.1.70`)**
->
 > This fork extends upstream **Strata v0.2.23** with general AMD HIP & `gfx906` (Radeon Pro VII / Radeon VII / Instinct MI50 16 GB & 32 GB / MI60) Wave64 DLOPS, dynamic `librocblas` Tensile FP16 MoE prefill, `DFlash 2` Wave64 speculative decoding, pinned hybrid RAM DMA, hoisted GSQ-RCO (`IQ3_S` / `IQ4_NL` / `Q2_0`) `fdot2` kernels, and NUMA-aware AVX2 host optimizations — **with zero 16 GB / MI50 hardcoding, automatic GPU/ISA rollback, and strict 100% Bitwise Parity / 0% Quality Degradation**.
 >
 > - **Parity Verified (`100% PASS`):** `22/22` CTest parity suite (`20/20` Qwen GPU + AVX2 + `ink_host_sk_test` + `ink_hip_gguf_types_test`), `ink_hip_test OVERALL: PASS`, `--selfcheck --verify-hash PASS`, and `DFlash 2` `--spec-check` (`RESULT: identical`, `max|dlogit| = 0`).
@@ -8,6 +5,8 @@
 > - **Instinct MI50 32 GB Highlights (`100% VRAM`, `FP16 KV`, Auto `chunk=2048` + Part A rocBLAS Autotune):** `SQ-20` **`51.4 tok/s`** plain / **`55.1 tok/s`** `DFlash 2` (**`67.4 tok/s`** JSON peak) and **`567.1 ppts`** @ 4K / **`551.0 ppts`** @ 8K prefill (**`633.1 ppts`** @ `--chunk 4096`, `3.0x` tiled `fdot2` FlashAttn, `64/64` long-prompt parity); `SQ-15` **`568.7 ppts`** / **`47.6 tok/s`**; `IQ3_S` **`567.8 ppts`** / **`44.7 tok/s`** (`fallbacks=0, rollbacks=0`).
 > - **Qwen3.8-Flash-Next Highlights (`strata 0.1.70`, `IQ3_S`, `--kv int8`):** Up to **`54.0 tok/s`** chat (**`48.6`** med, **+32.8%** vs 16 GB) / **`605.5–614.2 tok/s`** 4K / **`660.7–661.5 tok/s`** 16K prefill (`+37.0%` vs f32) & **`5.36 s`** Agent TTFT (`-25.6%`) on MI50 32 GB (**`28/28` bitwise parity**, `0 flat_load_` expert kernels, Wave 1+2 bitwise-exact ports from upstream PR `#5033` & `hboyd2003`; `41.5 / 45.7 / 596.4` on 16 GB)
 > - **Full Build Guide, ISA Audit & Benchmarks:** See [**`docs/GFX906_OPTIMIZATION.md`**](docs/GFX906_OPTIMIZATION.md).
+> - **Docker Hub (`qphu/strata-gfx906-gemini`) & Manual Build Guide:** Ready-to-run ROCm 6.1.2 image shipping both `strata` (Qwen) & `strata-inkling` (Inkling-2-Mini) — see [`docs/DOCKER_GFX906.md`](docs/DOCKER_GFX906.md) & `tools/docke>
+> **General AMD HIP & Vega 20 (`gfx906`) Unified Build — Strata v0.2.23 (`strata 0.1.70` + `strata-inkling 0.1.70`)**
 > - *Optimization engineering & ISA analysis developed with **Gemini Argon and Neon**.*
 
 ---
