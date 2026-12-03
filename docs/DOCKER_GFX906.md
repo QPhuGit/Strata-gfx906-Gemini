@@ -145,12 +145,35 @@ DOCKER_BUILDKIT=1 docker build \
 
 ---
 
-## 3. Publish to Docker Hub (`qphu/strata-gfx906-gemini`)
+## 3. Versioning, Tags & Publishing (`qphu/strata-gfx906-gemini`)
+
+### 3.1 Image Tagging Policy (Semantic Versioning — `MAJOR.MINOR.PATCH`)
+
+All tags for a release point to the same OCI digest (~6.24 GB unpacked / ~1.06 GB compressed on Docker Hub):
+
+| Tag Pattern | Type | Policy & When to Bump | Example (`v0.2.23`) |
+| --- | --- | --- | --- |
+| `MAJOR.MINOR.PATCH` | Immutable | Pin for reproducible deployments. Bump `PATCH` for Docker/packaging or kernel fixes on the same upstream Strata version. | `1.0.1` |
+| `MAJOR.MINOR.PATCH-strata<UP>-rocm<VER>` | Immutable | Full provenance combining fork SemVer, upstream Strata version, and ROCm runtime version. | `1.0.1-strata0.2.23-rocm6.1.2` |
+| `MAJOR.MINOR` | Floating | Tracks the latest `PATCH` fix in the same minor series. Bump `MINOR` when rebasing to a newer upstream Strata release or adding major optimizations. | `1.0` |
+| `MAJOR` | Floating | Tracks the latest compatible `1.x.x` release. Bump `MAJOR` for breaking changes (e.g., ROCm major upgrade or volume/entrypoint changes). | `1` |
+| `v<UP>-rocm<VER>` | Floating | Convenience alias tracking the latest verified build for that upstream Strata + ROCm pairing. | `v0.2.23-rocm6.1.2` |
+| `latest` | Floating | Always points to the newest verified stable release. | `latest` |
+
+### 3.2 Tag & Push to Docker Hub
 
 ```bash
+IMG="qphu/strata-gfx906-gemini"
+docker tag "${IMG}:latest" "${IMG}:1.0.1"
+docker tag "${IMG}:latest" "${IMG}:1.0"
+docker tag "${IMG}:latest" "${IMG}:1"
+docker tag "${IMG}:latest" "${IMG}:1.0.1-strata0.2.23-rocm6.1.2"
+docker tag "${IMG}:latest" "${IMG}:v0.2.23-rocm6.1.2"
+
 docker login -u user
-docker push user/strata-gfx906-gemini:v0.2.23-rocm6.1.2
-docker push user/strata-gfx906-gemini:latest
+for tag in 1.0.1 1.0 1 1.0.1-strata0.2.23-rocm6.1.2 v0.2.23-rocm6.1.2 latest; do
+  docker push "${IMG}:${tag}"
+done
 ```
 
 ---
