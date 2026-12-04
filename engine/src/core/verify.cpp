@@ -384,7 +384,7 @@ bool env_nonzero(const char* name) {
 }
 std::atomic<bool> g_mk_off{false};
 bool g_megakernel() {
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)   // gfx906 too (opt-in)
     static const bool on = [] {
         const char* v = std::getenv("STRATA_MEGAKERNEL");
         return v != nullptr && std::atoi(v) != 0;
