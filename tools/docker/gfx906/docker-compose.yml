@@ -50,7 +50,7 @@ services:
     ulimits:
       memlock: -1
     environment:
-      - STRATA_ROCBLAS_TUNING=/opt/strata/tuning-defaults/gfx906-inkling-hss-4.1.2.txt
+      - STRATA_ROCBLAS_TUNING=/opt/strata/tuning-defaults/gfx906-inkling-hss-5.5.0.txt
     volumes:
       - ./models:/models:ro
       - ./tuning:/tuning

@@ -760,7 +760,7 @@ private:
                 e->sol.store(0, std::memory_order_relaxed);
             } else {
                 int32_t sidx = static_cast<int32_t>(std::strtol(sol_tok.c_str(), nullptr, 10));
-                if (sidx <= 0) continue;
+                if (sidx == 0) continue;
                 e->sol.store(sidx, std::memory_order_relaxed);
             }
             loaded[key] = std::move(e);
@@ -799,7 +799,7 @@ private:
             int32_t sol = e->sol.load(std::memory_order_relaxed);
             char ta = (k.transA == rb_tune_detail::kOpTrans) ? 'T' : 'N';
             char tb = (k.transB == rb_tune_detail::kOpTrans) ? 'T' : 'N';
-            if (sol > 0) {
+            if (sol != 0) {
                 std::snprintf(buf, sizeof(buf), "%c %c %d %d %d %u %d # gain=%.3fx max_abs=%.2e rel_l2=%.2e\n",
                               ta, tb, k.m, k.n_bucket, k.k, static_cast<unsigned>(k.beta_nz),
                               sol, e->gain_x, e->max_abs, e->rel_l2);
@@ -1007,7 +1007,7 @@ private:
         size_t ev_cnt = 0;
         for (int32_t sidx : sols) {
             if (ev_cnt >= lim) break;
-            if (sidx <= 0 || !seen.insert(sidx).second) continue;
+            if (sidx == 0 || !seen.insert(sidx).second) continue;
             ++ev_cnt;
             double ms = 0.0;
             if (!rb_bench_sol_locked(st, key, n, lda, ldb, ldd, ba.ptr, bb.ptr, d_cw,
@@ -1070,7 +1070,7 @@ private:
         rb_save_tuning_file_atomic();
 
         if (rb_verbose_ >= 1 || rb_autotune_ > 0) {
-            if (best_sol > 0) {
+            if (best_sol != 0) {
                 std::fprintf(stderr,
                     "[strata][rocblas][dev%d] AUTOTUNE (T,N m=%d n_b=%d k=%d) -> sol=%d (%.3fx vs %.4f ms, max_abs=%.2e, rel_l2=%.2e, tested=%zu/%zu)\n",
                     rb_dev_id_, m, n, k, best_sol, best_gain, t_def, best_ma, best_rl2, ranked.size(), sols.size());
@@ -1130,7 +1130,7 @@ private:
         }
         if (!entry) return false;
         const int32_t sol = entry->sol.load(std::memory_order_acquire);
-        if (sol <= 0) return false;
+        if (sol == 0) return false;
 
         if (rb_verbose_ >= 1 && entry->logged.exchange(1, std::memory_order_relaxed) == 0) {
             std::fprintf(stderr,

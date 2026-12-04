@@ -171,6 +171,17 @@ With `strata::core::ink_auto_chunk` (automatic `chunk=2048`, `SWA KV ring=3072` 
 
 ---
 
+
+#### Release `v2.0.0` Verified on MI50 32 GB (Wave 1 + Wave 2A Bitwise-Exact + ROCm 7.14 / Ubuntu 24.04 Slim `463 MB` Compressed)
+- **Bitwise-Exact Kernel Ports:** `Q6K_R4` (`R=4`), `wave_rows_dot` (`R=2/4`), `strata_imul<M24>` (`__mul24`), 2-op SWAR `sub32` in `native_mmvq.cu` (`0` VGPR spills); `perf/gfx906-adapt-copy` (`STRATA_HIP_ADAPT_KERNEL_COPY=1`) & `perf/gfx906-draft-copy` (`STRATA_ADAPT_COPY_BLOCKS=16`, `STRATA_ADAPT_COPY_BATCH=1`, QSA/verify unrolls); plus `ink_hip_blaslt.hpp` signed `solution_id != 0` support for `rocBLAS 5.5` (`tested=93/93`, up to `1.327x` gain).
+- **LM Head `Q6_K` (`STRATA_VERIFY_PROFILE=1`, zero hangs on ROCm 7.14):** **`0.91 ms`** (`573 GB/s` effective HBM2 — **-24.8%** faster than `hboyd2003` ROCm 10.1's `1.21 ms` and **~10x** faster than ROCm 6.1.2's `8.88 ms` TAIL).
+- **Qwen3.8-Flash-Next `IQ3_S` (`strata_bench.py --runs 3`, MI50 32 GB 150 W, `numactl` Node 1, `drop_caches`):**
+  - **Chat Decode:** **`60.40 tok/s`** med (**`69.0`** peak, **+26.9%** vs `1.0.2-rocm6.1.2`, **+2.9%** vs `C_hboyd_matched`).
+  - **Chat TTFT:** **`0.54 s`** (**-19.3%** vs `1.0.2`, **-3.6%** vs `C_hboyd_matched`).
+  - **Agent Decode:** **`75.40 tok/s`** med (**`89.3`** peak, **+26.3%** vs `1.0.2`, **+26.7%** vs `C_hboyd_matched`, **+14.1%** vs `D_hboyd_max_ro`).
+  - **4K / 16K Prompt:** **`643.50 tok/s`** (`6.28 s`, **+9.5%**) / **`695.30 tok/s`** (`23.16 s`, **+5.5%**) with bundled 85-solution `rocBLAS 5.5.0.cd957402309` table.
+- **Docker Footprint:** **`2.31 GB` unpacked / `463 MB` compressed** (`4.7x` smaller than `hboyd2003`'s `2.19 GB` compressed while shipping both `strata` and `strata-inkling`).
+
 ## Credits, Applied Repositories & Attribution
 
 This branch (`gfx906-opt-0.2.23`) combines original `gfx906` / Broadwell-EP engineering with carefully audited, **100% Bitwise-Exact (`0 ULP` / `0%` degradation)** ports from the following repositories and upstream contributions:

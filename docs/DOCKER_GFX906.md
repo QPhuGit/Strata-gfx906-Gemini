@@ -3,7 +3,7 @@
 Official container guide for running and manually building **Strata-gfx906-Gemini (`v0.2.23`)** on **AMD Vega 20 (`gfx906`)** GPUs:
 - **Supported GPUs:** AMD Instinct MI50 16 GB / 32 GB, Instinct MI60 32 GB, Radeon VII, Radeon Pro VII.
 - **Ships BOTH engines at 100% Bitwise Parity (`28/28` CTest PASS):**
-  - `/usr/local/bin/strata` — **Qwen3.8-Flash-Next** (Wave 1 + Wave 2 bitwise-exact ports, `ROCm/rocBLAS#1529` preload fix; `48.6–54.0 tok/s` chat decode & `605–661 tok/s` 4K/16K prefill on MI50 32 GB).
+  - `/usr/local/bin/strata` — **Qwen3.8-Flash-Next** (Wave 1 + Wave 2 bitwise-exact ports, `ROCm/rocBLAS#1529` preload fix; `60.4–69.0 tok/s` chat decode & `643.5–695.3 tok/s` 4K/16K prefill on MI50 32 GB).
   - `/usr/local/bin/strata-inkling` — **Inkling-2-Mini** (`SQ-20` / `SQ-15` / lossless `IQ3_S.gguf` + Wave64 `DFlash 2`, `3.0x` tiled `fdot2` FlashAttention, VRAM-aware `ink_auto_chunk`, Part A dynamic `rocBLAS` autotuner; `51.4–67.4 tok/s` decode & `567–633 ppts` @ 4K on MI50 32 GB).
   - `/usr/local/bin/tune_rocblas`, `/usr/local/bin/strata-vision`, `/usr/local/bin/strata-vision-hip`, and all `strata-*` engine tools.
 
@@ -12,7 +12,7 @@ Official container guide for running and manually building **Strata-gfx906-Gemin
 ## 1. Quick Start — Pull from Docker Hub (`qphu/strata-gfx906-gemini`)
 
 ### Host Prerequisites
-- Linux kernel with working `amdgpu`, `/dev/kfd`, and `/dev/dri` (no host ROCm userspace required — ROCm 6.1.2 runtime is bundled inside the image).
+- Linux kernel with working `amdgpu`, `/dev/kfd`, and `/dev/dri` (no host ROCm userspace required — ROCm 7.14 runtime (`librocblas 5.5` + `HIP 7.14`) on slim Ubuntu 24.04 (~463 MB compressed) is bundled inside the image).
 - Docker Engine (`24.0+`) with your user in the `docker` group.
 
 ### 1.1 Pull & Verify GPU Inside Container
@@ -79,7 +79,7 @@ docker run --rm $NUMA_FLAGS \
   --device=/dev/kfd --device=/dev/dri \
   --group-add video --group-add render \
   --ipc=host --security-opt seccomp=unconfined --ulimit memlock=-1 \
-  -e STRATA_ROCBLAS_TUNING=/opt/strata/tuning-defaults/gfx906-inkling-hss-4.1.2.txt \
+  -e STRATA_ROCBLAS_TUNING=/opt/strata/tuning-defaults/gfx906-inkling-hss-5.5.0.txt \
   -v /mnt/nvme/models/inkling2mini:/models:ro \
   --entrypoint /usr/local/bin/strata-inkling \
   qphu/strata-gfx906-gemini:latest \
@@ -97,7 +97,7 @@ cd Strata-gfx906-Gemini
 ```
 
 ### 2.1 Portable AVX2 Build (Recommended for Docker Hub / Multi-Machine Sharing)
-Uses `STRATA_PORTABLE=ON` (`-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON`) on official AMD `rocm/dev-ubuntu-22.04:6.1.2-complete`, ensuring zero `SIGILL` across all x86-64 AVX2 CPUs:
+Uses `STRATA_PORTABLE=ON` (`-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON`) on official AMD `docker.io/mixa3607/rocm-gfx906:7.14-complete`, ensuring zero `SIGILL` across all x86-64 AVX2 CPUs:
 ```bash
 DOCKER_BUILDKIT=1 docker build \
   -f tools/docker/gfx906/Dockerfile \
@@ -137,11 +137,11 @@ DOCKER_BUILDKIT=1 docker build \
 
 | Build Arg | Default | Description |
 | --- | --- | --- |
-| `ROCM_IMAGE` | `rocm/dev-ubuntu-22.04:6.1.2-complete` | Base ROCm image (official AMD ROCm 6.1.2 or community `mixa3607/rocm-gfx906:*`) |
+| `ROCM_IMAGE` | `docker.io/mixa3607/rocm-gfx906:7.14-complete` | Base ROCm image (official AMD ROCm 6.1.2 or community `mixa3607/rocm-gfx906:*`) |
 | `STRATA_PORTABLE` | `ON` | `ON`: portable AVX2+FMA+F16C (`GGML_NATIVE=OFF`) for Docker Hub; `OFF`: `-march=native` |
 | `CMAKE_HIP_FLAGS` | *(empty)* | Extra compiler flags passed to HIP compilation |
 | `STRATA_COMMIT` | *(empty)* | Git revision stamped into OCI image labels |
-| `STRATA_VERSION` | `v0.2.23-gfx906-gemini` | Version tag stamped into OCI image labels |
+| `STRATA_VERSION` | `v2.0.0-strata0.2.23-rocm7.14` | Version tag stamped into OCI image labels |
 
 ---
 
@@ -149,7 +149,7 @@ DOCKER_BUILDKIT=1 docker build \
 
 ### 3.1 Image Tagging Policy (Semantic Versioning — `MAJOR.MINOR.PATCH`)
 
-All tags for a release point to the same OCI digest (~6.24 GB unpacked / ~1.06 GB compressed on Docker Hub):
+All tags for a release point to the same OCI digest (~2.31 GB unpacked / ~463 MB compressed (2.0.0 ROCm 7.14 + Ubuntu 24.04 slim) on Docker Hub):
 
 | Tag Pattern | Type | Policy & When to Bump | Example (`v0.2.23`) |
 | --- | --- | --- | --- |
@@ -160,7 +160,18 @@ All tags for a release point to the same OCI digest (~6.24 GB unpacked / ~1.06 G
 | `v<UP>-rocm<VER>` | Floating | Convenience alias tracking the latest verified build for that upstream Strata + ROCm pairing. | `v0.2.23-rocm6.1.2` |
 | `latest` | Floating | Always points to the newest verified stable release. | `latest` |
 
-### 3.2 Tag & Push to Docker Hub
+### 3.2 Automated Release Script (`tools/docker/gfx906/release.sh`)
+
+Build, run all 4 MI50 GPU smoke tests (`strata-device`, `strata`, `tune_rocblas`, `strata-inkling --selfcheck`), tag all 6 SemVer aliases, and push to Docker Hub:
+```bash
+# Dry-run locally (build + GPU smoke-test + local tags, no push):
+tools/docker/gfx906/release.sh 2.0.0 --upstream 0.2.23 --rocm 7.14 --no-push
+
+# Official release to Docker Hub (2.0.0, 2.0, 2, 2.0.0-strata0.2.23-rocm7.14, v0.2.23-rocm7.14, latest):
+tools/docker/gfx906/release.sh 2.0.0 --upstream 0.2.23 --rocm 7.14
+```
+
+### 3.3 Manual Tag & Push to Docker Hub
 
 ```bash
 IMG="qphu/strata-gfx906-gemini"

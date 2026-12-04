@@ -12,7 +12,7 @@ detect_rocblas_ver() {
   python3 - << 'PY_DETECT_EOF' 2>/dev/null || true
 import ctypes
 rb = None
-for lib in ("librocblas.so.4", "librocblas.so.5", "librocblas.so"):
+for lib in ("librocblas.so.5", "librocblas.so.4", "librocblas.so"):
     try:
         rb = ctypes.CDLL(lib)
         break

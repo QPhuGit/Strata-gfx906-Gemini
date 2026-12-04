@@ -1,7 +1,8 @@
 # Strata-gfx906-Gemini (v0.2.23) for AMD gfx906 (MI50 16/32 GB, MI60, Radeon VII / Pro VII)
-# Ships BOTH strata (Qwen3.8-Flash-Next) and strata-inkling (Inkling-2-Mini) at 100% Bitwise Parity.
+# Stage 1: mixa3607/rocm-gfx906:7.14-complete (HIP 7.14 + Clang 23 + gfx906 rocBLAS 5.5)
+# Stage 2: ultra-slim Ubuntu 24.04 runtime (~0.7-0.9 GB compressed) shipping BOTH strata & strata-inkling.
 
-ARG ROCM_IMAGE=rocm/dev-ubuntu-22.04:6.1.2-complete
+ARG ROCM_IMAGE=docker.io/mixa3607/rocm-gfx906:7.14-complete
 
 # ---- Stage 1: build strata, strata-inkling, engine tools & vision encoders
 FROM ${ROCM_IMAGE} AS build
@@ -20,21 +21,20 @@ ARG STRATA_PORTABLE=ON
 ARG ENGINE_TOOLS="strata-concurrent strata-dequant strata-device strata-gguf strata-load strata-overlap strata-plan strata-q36ref tune_rocblas"
 
 RUN set -e; \
+    LLVM_BIN="$ROCM_PATH/llvm/bin"; \
+    if [ ! -x "$LLVM_BIN/clang++" ] && [ -x "$ROCM_PATH/lib/llvm/bin/clang++" ]; then LLVM_BIN="$ROCM_PATH/lib/llvm/bin"; fi; \
     GGML_PORT_FLAGS="-DGGML_NATIVE=ON"; \
     if [ "${STRATA_PORTABLE}" = "ON" ]; then \
       GGML_PORT_FLAGS="-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON"; \
-    fi; \
-    if [ ! -f "$ROCM_PATH/lib/cmake/rocblas/rocblas-config.cmake" ] || [ ! -f "$ROCM_PATH/lib/cmake/hipblas/hipblas-config.cmake" ]; then \
-      apt-get update && apt-get install -y --no-install-recommends rocblas-dev hipblas-dev && rm -rf /var/lib/apt/lists/*; \
     fi; \
     cmake -G Ninja -S engine -B build -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_PREFIX_PATH="$ROCM_PATH" \
       -DSTRATA_HIP_GFX906=ON -DSTRATA_ENABLE_HIP=OFF \
       -DCMAKE_HIP_ARCHITECTURES=gfx906 -DSTRATA_HIP_ARCHS=gfx906 \
       "-DCMAKE_HIP_FLAGS=${CMAKE_HIP_FLAGS}" \
-      -DCMAKE_C_COMPILER="$ROCM_PATH/llvm/bin/clang" \
-      -DCMAKE_CXX_COMPILER="$ROCM_PATH/llvm/bin/clang++" \
-      -DCMAKE_HIP_COMPILER="$ROCM_PATH/llvm/bin/clang++" \
+      -DCMAKE_C_COMPILER="$LLVM_BIN/clang" \
+      -DCMAKE_CXX_COMPILER="$LLVM_BIN/clang++" \
+      -DCMAKE_HIP_COMPILER="$LLVM_BIN/clang++" \
       -DCMAKE_HIP_COMPILER_ROCM_ROOT="$ROCM_PATH" \
       -DSTRATA_BUILD_TESTS=OFF -DSTRATA_PORTABLE="${STRATA_PORTABLE}" ${GGML_PORT_FLAGS}; \
     TARGETS="strata strata-inkling"; \
@@ -45,19 +45,17 @@ RUN set -e; \
 
 RUN set -e; \
     if [ -f terminal/tools/vision/CMakeLists.txt ]; then \
-      GGML_PORT_FLAGS="-DGGML_NATIVE=ON"; \
-      if [ "${STRATA_PORTABLE}" = "ON" ]; then \
-        GGML_PORT_FLAGS="-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON"; \
-      fi; \
+      LLVM_BIN="$ROCM_PATH/llvm/bin"; \
+      if [ ! -x "$LLVM_BIN/clang++" ] && [ -x "$ROCM_PATH/lib/llvm/bin/clang++" ]; then LLVM_BIN="$ROCM_PATH/lib/llvm/bin"; fi; \
       cmake -G Ninja -S terminal/tools/vision -B build-vision -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_C_COMPILER="$ROCM_PATH/llvm/bin/clang" \
-        -DCMAKE_CXX_COMPILER="$ROCM_PATH/llvm/bin/clang++" \
+        -DCMAKE_C_COMPILER="$LLVM_BIN/clang" \
+        -DCMAKE_CXX_COMPILER="$LLVM_BIN/clang++" \
         -DSTRATA_VISION_CUDA=OFF -DSTRATA_PORTABLE="${STRATA_PORTABLE}"; \
       cmake --build build-vision --target strata-vision -j "$(nproc)"; \
       cmake -G Ninja -S terminal/tools/vision -B build-vision-hip -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_C_COMPILER="$ROCM_PATH/llvm/bin/clang" \
-        -DCMAKE_CXX_COMPILER="$ROCM_PATH/llvm/bin/clang++" \
-        -DCMAKE_HIP_COMPILER="$ROCM_PATH/llvm/bin/clang++" \
+        -DCMAKE_C_COMPILER="$LLVM_BIN/clang" \
+        -DCMAKE_CXX_COMPILER="$LLVM_BIN/clang++" \
+        -DCMAKE_HIP_COMPILER="$LLVM_BIN/clang++" \
         -DCMAKE_HIP_COMPILER_ROCM_ROOT="$ROCM_PATH" \
         -DCMAKE_PREFIX_PATH="$ROCM_PATH" -DCMAKE_HIP_ARCHITECTURES=gfx906 \
         "-DCMAKE_HIP_FLAGS=-DHIPBLAS_V2 ${CMAKE_HIP_FLAGS}" \
@@ -66,7 +64,7 @@ RUN set -e; \
       cmake --build build-vision-hip --target strata-vision -j "$(nproc)"; \
     fi
 
-# Stage outputs + extract ONLY gfx906 ROCm runtime .so & 156 Tensile files (~142 MB instead of 23 GB!)
+# Stage outputs + extract ONLY gfx906 ROCm runtime .so & Tensile library (~110 MB on ROCm 7.14!)
 # (NEVER strip HIP binaries: preserves .hip_fatbin sections)
 RUN set -e; \
     mkdir -p /out/bin /out/opt/docs /out/opt/tuning-defaults /out/rocm/lib/rocblas/library; \
@@ -100,13 +98,15 @@ RUN set -e; \
     }; \
     SEEDS="/out/bin/strata /out/bin/strata-inkling"; \
     for f in /out/bin/strata-* /out/bin/tune_rocblas; do [ -f "$f" ] && SEEDS="${SEEDS} $f"; done; \
-    for extra in librocblas.so.4 librocblas.so.5 librocblas.so libhipblas.so.2 libamdhip64.so.6 libhsa-runtime64.so.1 libamd_comgr.so.2 libhiprtc.so.6 librocm_smi64.so.6 libhsakmt.so.1; do \
-      for d in "$ROCM_PATH/lib" "$ROCM_PATH/lib64"; do \
-        if [ -e "$d/$extra" ]; then copy_so "$d/$extra"; SEEDS="${SEEDS} $d/$extra"; fi; \
+    for d in "$ROCM_PATH/lib" "$ROCM_PATH/lib64" "$ROCM_PATH/llvm/lib" "$ROCM_PATH/lib/llvm/lib"; do \
+      [ -d "$d" ] || continue; \
+      for pat in 'librocblas.so*' 'libhipblas.so*' 'libamdhip64.so*' 'libhsa-runtime64.so*' 'libamd_comgr.so*' 'libhiprtc.so*' 'librocm_smi64.so*' 'libhsakmt.so*' 'librocprofiler-register.so*' 'libomp.so*'; do \
+        for f in "$d"/$pat; do \
+          [ -e "$f" ] || continue; \
+          copy_so "$f"; \
+          SEEDS="${SEEDS} $f"; \
+        done; \
       done; \
-    done; \
-    for lp in "$ROCM_PATH/llvm/lib/libomp.so" "$ROCM_PATH/lib/llvm/lib/libomp.so"; do \
-      if [ -e "$lp" ]; then copy_so "$lp"; SEEDS="${SEEDS} $lp"; fi; \
     done; \
     for pass in 1 2; do \
       for dep in $(ldd ${SEEDS} 2>/dev/null | grep -o '/opt/rocm[^ ]*' | sort -u); do \
@@ -115,25 +115,26 @@ RUN set -e; \
       done; \
     done; \
     for f in "$ROCM_PATH/lib/rocblas/library/"*; do \
+      [ -e "$f" ] || continue; \
       bn="$(basename "$f")"; \
       case "$bn" in \
-        *gfx906*) [ -f "$f" ] && cp "$f" /out/rocm/lib/rocblas/library/ ;; \
+        *gfx906*) cp -a "$f" /out/rocm/lib/rocblas/library/ ;; \
         *gfx*) ;; \
-        *) [ -f "$f" ] && cp "$f" /out/rocm/lib/rocblas/library/ ;; \
+        *) cp -a "$f" /out/rocm/lib/rocblas/library/ ;; \
       esac; \
     done; \
     du -sh /out/rocm/lib /out/rocm/lib/rocblas/library /out/bin
 
-# ---- Stage 2: ultra-slim Ubuntu 22.04 runtime (~2.5-3.5 GB disk, ~1 GB compressed!)
-FROM ubuntu:22.04
+# ---- Stage 2: ultra-slim Ubuntu 24.04 runtime
+FROM ubuntu:24.04
 ARG STRATA_COMMIT=
-ARG STRATA_VERSION=v0.2.23-gfx906-gemini
-ARG ROCM_IMAGE=rocm/dev-ubuntu-22.04:6.1.2-complete
+ARG STRATA_VERSION=v2.0.0-strata0.2.23-rocm7.14
+ARG ROCM_IMAGE=docker.io/mixa3607/rocm-gfx906:7.14-complete
 ENV DEBIAN_FRONTEND=noninteractive ROCM_PATH=/opt/rocm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates numactl python3 python3-venv tini \
-    libnuma1 libdrm2 libdrm-amdgpu1 libelf1 libstdc++6 libgomp1 libtinfo6 libzstd1 zlib1g \
+    libnuma1 libdrm2 libdrm-amdgpu1 libelf1t64 libstdc++6 libgomp1 libtinfo6 libzstd1 zlib1g \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/*
 
 WORKDIR /opt/strata
@@ -165,20 +166,20 @@ ENV PATH=/opt/strata/venv/bin:$PATH \
     STRATA_ROCBLAS_TUNING=/tuning \
     STRATA_AUTO_TUNE_ROCBLAS=defaults
 
-# Build-time ldd verification on all binaries AND librocblas.so (zero missing libs guaranteed)
+# Build-time ldd verification on all binaries AND core ROCm runtime libraries
 RUN set -e; \
-    for f in /usr/local/bin/strata /usr/local/bin/strata-* /usr/local/bin/tune_rocblas /opt/rocm/lib/librocblas.so*; do \
+    for f in /usr/local/bin/strata /usr/local/bin/strata-* /usr/local/bin/tune_rocblas /opt/rocm/lib/librocblas.so* /opt/rocm/lib/libamdhip64.so*; do \
       [ -f "$f" ] || continue; \
       head -c4 "$f" | grep -q ELF || continue; \
       if ldd "$f" | grep "not found"; then echo "MISSING LIBRARIES: $f"; exit 1; fi; \
     done; \
-    python3 -c "import serve.server, serve.prometheus, textual, safetensors; print('Strata-gfx906-Gemini slim runtime OK')"
+    python3 -c "import serve.server, serve.prometheus, textual, safetensors; print('Strata-gfx906-Gemini Ubuntu 24.04 + ROCm 7.14 slim runtime OK')"
 
 VOLUME ["/models", "/data", "/config", "/cache", "/tuning"]
 EXPOSE 8080
 
 LABEL org.opencontainers.image.title="Strata gfx906 Gemini" \
-      org.opencontainers.image.description="Strata v0.2.23 slim runtime for AMD gfx906 (MI50 16/32 GB, MI60, Radeon VII/Pro VII) - Qwen3.8-Flash-Next & Inkling-2-Mini (100% Bitwise Parity)" \
+      org.opencontainers.image.description="Strata v0.2.23 slim Ubuntu 24.04 + ROCm 7.14 runtime for AMD gfx906 (MI50 16/32 GB, MI60, Radeon VII/Pro VII) - Qwen3.8-Flash-Next & Inkling-2-Mini (100% Bitwise Parity)" \
       org.opencontainers.image.source="https://github.com/QPhuGit/Strata-gfx906-Gemini" \
       org.opencontainers.image.revision="${STRATA_COMMIT}" \
       org.opencontainers.image.version="${STRATA_VERSION}" \
