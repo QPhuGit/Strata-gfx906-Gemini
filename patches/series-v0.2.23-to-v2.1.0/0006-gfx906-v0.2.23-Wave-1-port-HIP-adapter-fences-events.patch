@@ -1,0 +1,595 @@
+From f23bcb5d8cdf59b3892684b5d1d3d3c3c83245f3 Mon Sep 17 00:00:00 2001
+From: Quoc Phu <n.quocphu@gmail.com>
+Date: Wed, 2 Dec 2026 09:03:55 +0700
+Subject: [PATCH 06/11] gfx906(v0.2.23): Wave 1 port - HIP adapter
+ fences/events/32-lane votes (#2), centralized DPP shfl (#3), multi-block
+ argmax (#4), HC_MIX_H16 (#5b), tool link fix (#11) [22/22 parity]
+
+---
+ engine/cmake/strata_gpu_engine.cmake          |  6 +-
+ engine/include/strata/kernels/fence.cuh       | 11 ++++
+ .../include/strata/kernels/verify_kernels.hpp |  2 +-
+ .../strata/platform/hip_compat/strata_hip.h   | 56 ++++++++++++++++++-
+ engine/include/strata/prefill/gemm.hpp        |  2 +
+ engine/include/strata/prefill/kernels.hpp     |  2 +
+ engine/src/core/verify.cpp                    | 14 +++--
+ engine/src/kernels/cuda/elementwise.cu        | 25 +++++----
+ engine/src/kernels/cuda/fused_gr.cu           |  9 +--
+ engine/src/kernels/cuda/verify_kernels.cu     | 46 ++++++---------
+ engine/src/prefill/gemm.cu                    |  1 +
+ engine/src/prefill/kernels.cu                 | 20 ++++++-
+ engine/src/prefill/prefill.cpp                | 19 ++++++-
+ 13 files changed, 152 insertions(+), 61 deletions(-)
+ create mode 100644 engine/include/strata/kernels/fence.cuh
+
+diff --git a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+index 303e0818b..eb9063e78 100644
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -24,16 +24,16 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
+   target_link_libraries(strata-device PRIVATE strata_core)
+ 
+   add_executable(strata-load src/core/load_main.cpp)
+-  target_link_libraries(strata-load PRIVATE strata_core strata_kernels)
++  target_link_libraries(strata-load PRIVATE strata_core strata_kernels strata_kernels_cpu)
+ 
+   add_executable(strata-concurrent src/core/concurrent_main.cpp)
+   target_include_directories(strata-concurrent PRIVATE ${_strata_gpu_include_directories})
+-  target_link_libraries(strata-concurrent PRIVATE strata_core strata_kernels ${_strata_gpu_runtime_target})
++  target_link_libraries(strata-concurrent PRIVATE strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+ 
+   add_executable(strata-overlap src/core/overlap_main.cpp)
+   # a .cpp that calls cudaMemcpyAsync itself needs the toolkit headers and cudart explicitly
+   target_include_directories(strata-overlap PRIVATE ${_strata_gpu_include_directories})
+-  target_link_libraries(strata-overlap PRIVATE strata_core strata_kernels ${_strata_gpu_runtime_target})
++  target_link_libraries(strata-overlap PRIVATE strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+ 
+   # The load test needs the 34 GB artifact, so it is registered ONLY where that artifact exists.  A test that
+   # silently skips is a test that stops running; an absent registration is visible in the configure output.
+diff --git a/engine/include/strata/kernels/fence.cuh b/engine/include/strata/kernels/fence.cuh
+new file mode 100644
+index 000000000..f41f5771d
+--- /dev/null
++++ b/engine/include/strata/kernels/fence.cuh
+@@ -0,0 +1,11 @@
++// One-sided memory fences for device code: strata_hip.h's on gfx906, a full __threadfence elsewhere (same guarantees).
++#pragma once
++#if defined(STRATA_HIP_GFX906)
++#define STRATA_FENCE_RELEASE() strata_fence_release()
++#define STRATA_FENCE_ACQUIRE() strata_fence_acquire()
++#define STRATA_FENCE_SYSTEM_RELEASE() strata_fence_system_release()
++#else
++#define STRATA_FENCE_RELEASE() __threadfence()
++#define STRATA_FENCE_ACQUIRE() __threadfence()
++#define STRATA_FENCE_SYSTEM_RELEASE() __threadfence_system()
++#endif
+diff --git a/engine/include/strata/kernels/verify_kernels.hpp b/engine/include/strata/kernels/verify_kernels.hpp
+index 319c1322e..6f046951a 100644
+--- a/engine/include/strata/kernels/verify_kernels.hpp
++++ b/engine/include/strata/kernels/verify_kernels.hpp
+@@ -239,7 +239,7 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
+ inline constexpr int kNonfiniteBlocks = 16;
+ void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream);
+ /// True where row_top_prob_split runs as its own kernel (CUDA; AMD keeps the one-block row_top_prob, so it calls
+-/// that).  STRATA_MULTI_BLOCK_ARGMAX=0: off.
++/// that; gfx906 runs it opt-in with STRATA_MULTI_BLOCK_ARGMAX=1).  STRATA_MULTI_BLOCK_ARGMAX=0: off.
+ bool multi_block_head_ops();
+ /// True where the verify head's and the draft's greedy pick should be argmax_rows: sm_80 to sm_89 (the one-block
+ /// kernel is slow there; sm_90+ has sample_tokens' cluster kernel, other cards keep sample_tokens).
+diff --git a/engine/include/strata/platform/hip_compat/strata_hip.h b/engine/include/strata/platform/hip_compat/strata_hip.h
+index f1ea07a3a..cd8496b3a 100644
+--- a/engine/include/strata/platform/hip_compat/strata_hip.h
++++ b/engine/include/strata/platform/hip_compat/strata_hip.h
+@@ -199,14 +199,56 @@ inline hipError_t cudaInitDevice(int device, unsigned int device_flags, unsigned
+ #define __shfl_sync(mask, var, lane, ...) __shfl(var, lane, STRATA_SHFL_W(__VA_ARGS__))
+ #define __shfl_up_sync(mask, var, delta, ...) __shfl_up(var, delta, STRATA_SHFL_W(__VA_ARGS__))
+ #define __shfl_down_sync(mask, var, delta, ...) __shfl_down(var, delta, STRATA_SHFL_W(__VA_ARGS__))
+-#define __shfl_xor_sync(mask, var, lanemask, ...) __shfl_xor(var, lanemask, STRATA_SHFL_W(__VA_ARGS__))
+ // STRATA_SHFL_W() -> 32, STRATA_SHFL_W(w) -> w
+ #define STRATA_SHFL_W(...) STRATA_SHFL_W_I(dummy, ##__VA_ARGS__, STRATA_SHFL_W_GIVEN, STRATA_SHFL_W_DEFAULT)(__VA_ARGS__)
+ #define STRATA_SHFL_W_I(d, a, b, ...) b
+ #define STRATA_SHFL_W_GIVEN(w) (w)
+ #define STRATA_SHFL_W_DEFAULT(...) 32
+-#define __all_sync(mask, pred) __all(pred)
+-#define __any_sync(mask, pred) __any(pred)
++// STRATA_SHFL_W64() -> 64 (HIP's own __shfl_xor default, warpSize), STRATA_SHFL_W64(w) -> w
++#define STRATA_SHFL_W64(...) STRATA_SHFL_W_I(dummy, ##__VA_ARGS__, STRATA_SHFL_W_GIVEN, STRATA_SHFL_W64_DEFAULT)(__VA_ARGS__)
++#define STRATA_SHFL_W64_DEFAULT(...) 64
++
++// Exact xor shuffles without LDS round trips (STRATA_GFX906_DPP_SHFL, default 1; =0 restores ds_bpermute).
++#ifndef STRATA_GFX906_DPP_SHFL
++#define STRATA_GFX906_DPP_SHFL 1
++#endif
++template <int CTRL>
++static __device__ __forceinline__ int strata_dpp_i32(int v) {
++    return __builtin_amdgcn_update_dpp(0, v, CTRL, 0xf, 0xf, false);
++}
++static __device__ __forceinline__ int strata_xor_i32(int v, int m) {
++    if (m == 1) return strata_dpp_i32<0xb1>(v);
++    if (m == 2) return strata_dpp_i32<0x4e>(v);
++    if (m == 4) {
++        const int dn = strata_dpp_i32<0x124>(v);
++        const int up = strata_dpp_i32<0x12c>(v);
++        return (__lane_id() & 4u) ? dn : up;
++    }
++    if (m == 8) return strata_dpp_i32<0x128>(v);
++    return __builtin_amdgcn_ds_swizzle(v, 0x1f | (16 << 10));
++}
++template <typename T>
++static __device__ __forceinline__ T strata_shfl_xor(T var, int m, int w) {
++#if STRATA_GFX906_DPP_SHFL
++    if (__builtin_constant_p(m) && __builtin_constant_p(w) &&
++        (m == 1 || m == 2 || m == 4 || m == 8 || m == 16) && m < w && w <= 64 && (w & (w - 1)) == 0) {
++        if constexpr (sizeof(T) == 4 && __is_trivially_copyable(T)) {
++            return __builtin_bit_cast(T, strata_xor_i32(__builtin_bit_cast(int, var), m));
++        } else if constexpr (sizeof(T) == 8 && __is_trivially_copyable(T)) {
++            struct P { int lo, hi; };
++            P p = __builtin_bit_cast(P, var);
++            p.lo = strata_xor_i32(p.lo, m);
++            p.hi = strata_xor_i32(p.hi, m);
++            return __builtin_bit_cast(T, p);
++        }
++    }
++#endif
++    return (__shfl_xor)(var, m, w);
++}
++#define __shfl_xor_sync(mask, var, lanemask, ...) strata_shfl_xor(var, lanemask, STRATA_SHFL_W(__VA_ARGS__))
++#if STRATA_GFX906_DPP_SHFL
++#define __shfl_xor(var, lanemask, ...) strata_shfl_xor(var, lanemask, STRATA_SHFL_W64(__VA_ARGS__))
++#endif
+ 
+ static __device__ __forceinline__ unsigned int strata_ballot32(int pred) {
+     const unsigned long long b = __ballot(pred);
+@@ -214,6 +256,14 @@ static __device__ __forceinline__ unsigned int strata_ballot32(int pred) {
+ }
+ #define __ballot_sync(mask, pred) strata_ballot32(pred)
+ #define __activemask() ((unsigned int) (__ballot(1) >> (__lane_id() & 32u)))
++// 32-lane logical warp votes on wave64 (HIP's __any / __all vote over all 64 lanes)
++#define __any_sync(mask, pred) ((int) (strata_ballot32(pred) != 0u))
++#define __all_sync(mask, pred) ((int) (strata_ballot32(pred) == __activemask()))
++
++// One-sided fences (avoid CU L1 invalidation on pure release stores)
++static __device__ __forceinline__ void strata_fence_release() { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent"); }
++static __device__ __forceinline__ void strata_fence_acquire() { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); }
++static __device__ __forceinline__ void strata_fence_system_release() { __builtin_amdgcn_fence(__ATOMIC_RELEASE, ""); }
+ 
+ static __device__ __forceinline__ void strata_syncwarp() {
+     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+diff --git a/engine/include/strata/prefill/gemm.hpp b/engine/include/strata/prefill/gemm.hpp
+index 10e0b4795..c53a30c6a 100644
+--- a/engine/include/strata/prefill/gemm.hpp
++++ b/engine/include/strata/prefill/gemm.hpp
+@@ -64,6 +64,7 @@ public:
+     /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in
+     /// Y's own rows.  Off (default): every call is what it was.  Set by Prefill::init, together with set_act_f16.
+     void set_f16_io(bool on) { f16_io_ = on; }
++    void set_f16_no_widen(bool on) { f16_no_widen_ = on; }
+ 
+     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
+     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
+@@ -115,6 +116,7 @@ private:
+     void* mxfp8_state_ = nullptr;     // CUDA 12.8+ sm_120+: cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill state
+     size_t ws_bytes_ = 0;
+     bool f16_io_ = false;
++    bool f16_no_widen_ = false;
+     /// cuBLAS 12 answers the default FP16 algorithm of a few (N, K) shapes with CUBLAS_STATUS_INTERNAL_ERROR once
+     /// another CUDA device in the process has initialized its context (issue #1650, Turing + Pascal).  A fixed
+     /// algorithm (ALGO2) survives that state, but is markedly slower for the wide shapes, so only the shapes that
+diff --git a/engine/include/strata/prefill/kernels.hpp b/engine/include/strata/prefill/kernels.hpp
+index c47cb277c..b644fa83b 100644
+--- a/engine/include/strata/prefill/kernels.hpp
++++ b/engine/include/strata/prefill/kernels.hpp
+@@ -23,6 +23,8 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
+ /// gr_mix with xn recomputed from R, rs and w_norm exactly as gr_norm computes it (the same bits).
+ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
+               int64_t T, void* stream, uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr);
++void gr_mix_r_h16(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
++              int64_t T, void* stream, uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr);
+ /// F-2: gr_write, then gr_norm_rs of the next half (its norm weights) over the rows just written - the same bits as
+ /// the two calls, without reading R back.
+ /// S23 (opt-in STRATA_HC_UPMIX=1): the up projection (lo16 x w_up^T, BF16, FP32 accumulate) with gr_mix_r as its
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 200ee638d..6ebb450aa 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -96,6 +96,12 @@
+ #include <exception>
+ #include "strata/platform/cpu_relax.hpp"
+ 
++#if defined(STRATA_HIP_GFX906)
++#define STRATA_FORK_JOIN_EVENT_FLAGS (cudaEventDisableTiming | hipEventReleaseToDevice)
++#else
++#define STRATA_FORK_JOIN_EVENT_FLAGS cudaEventDisableTiming
++#endif
++
+ #if defined(STRATA_GPU_METAL)
+ // The Metal backend's decode window (metal/src/engine/window.cpp): this file's init/run/commit hand over to it.
+ namespace strata::metal_engine {
+@@ -1356,8 +1362,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+         return false;
+     }
+     if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
+-        cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
+-        cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
++        cudaEventCreateWithFlags(&ev_fork_, STRATA_FORK_JOIN_EVENT_FLAGS) != cudaSuccess ||
++        cudaEventCreateWithFlags(&ev_join_, STRATA_FORK_JOIN_EVENT_FLAGS) != cudaSuccess) {
+         err = "verify: event create failed";
+         return false;
+     }
+@@ -1367,10 +1373,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
+         const char* v = std::getenv("STRATA_DF_BRANCH");
+         df_branch_ = v != nullptr && std::atoi(v) != 0;
+         if (df_branch_ && df_fork_ == nullptr) {
+-            bool okb = cudaEventCreateWithFlags(&df_fork_, cudaEventDisableTiming) == cudaSuccess;
++            bool okb = cudaEventCreateWithFlags(&df_fork_, STRATA_FORK_JOIN_EVENT_FLAGS) == cudaSuccess;
+             for (int i = 0; i < 2 && okb; ++i)
+                 okb = cudaStreamCreateWithFlags(&df_side_[i], cudaStreamNonBlocking) == cudaSuccess &&
+-                      cudaEventCreateWithFlags(&df_join_[i], cudaEventDisableTiming) == cudaSuccess;
++                      cudaEventCreateWithFlags(&df_join_[i], STRATA_FORK_JOIN_EVENT_FLAGS) == cudaSuccess;
+             if (!okb) { cudaGetLastError(); df_branch_ = false; }
+         }
+     }
+diff --git a/engine/src/kernels/cuda/elementwise.cu b/engine/src/kernels/cuda/elementwise.cu
+index 4e9461361..e06f79181 100644
+--- a/engine/src/kernels/cuda/elementwise.cu
++++ b/engine/src/kernels/cuda/elementwise.cu
+@@ -1,4 +1,5 @@
+ // src/kernels/cuda/elementwise.cu - P2.S5's glue kernels.  See the header for why each exists.
++#include "strata/kernels/fence.cuh"
+ #include "strata/kernels/elementwise.hpp"
+ #include "strata/kernels/dp4a.hpp"
+ 
+@@ -207,17 +208,17 @@ void silu_inplace(float* x, int64_t n, void* stream) {
+ /// memory stays in the GPU's L2 until the stream is synchronized - the host never saw the ring (tests/hip/handoff:
+ /// 0 of 100 rings seen without a sync; volatile, a system-scope atomic store or a fence after the store: 100 of 100).
+ __global__ void doorbell_ring_kernel(uint32_t* seq) {
+-    __threadfence_system();
++    STRATA_FENCE_SYSTEM_RELEASE();
+     *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+ #if defined(__HIPCC__)  // #697: HIP only; on RDNA4 the volatile store alone can sit in L2 until the stream syncs
+-    __threadfence_system();
++    STRATA_FENCE_SYSTEM_RELEASE();
+ #endif
+ }
+ 
+ __global__ void doorbell_wait_kernel(const volatile uint32_t* flag, const volatile uint32_t* seq) {
+     const uint32_t want = *seq;
+     while (*flag != want) strata_spin_pause();
+-    __threadfence_system();
++    STRATA_FENCE_SYSTEM_RELEASE();
+ }
+ 
+ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) {
+@@ -243,7 +244,7 @@ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const vol
+     if (threadIdx.x == 0) {
+         if (wait_flag != nullptr) {   // 143-amdk: the wait_flag_ge launch folded in
+             while (*wait_flag < wait_value) strata_spin_pause();
+-            __threadfence_system();
++            STRATA_FENCE_SYSTEM_RELEASE();
+         }
+         int h = 0;
+         const int c = *count;
+@@ -316,12 +317,12 @@ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32
+         ids_out[threadIdx.x] = ids[threadIdx.x];
+         if (w_out != nullptr) w_out[threadIdx.x] = w[threadIdx.x];
+     }
+-    __threadfence_system();
++    STRATA_FENCE_SYSTEM_RELEASE();
+     __syncthreads();
+     if (threadIdx.x == 0) {
+         *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+ #if defined(__HIPCC__)  // #697: HIP only; on RDNA4 the volatile store alone can sit in L2 until the stream syncs
+-        __threadfence_system();
++        STRATA_FENCE_SYSTEM_RELEASE();
+ #endif
+     }
+ }
+@@ -337,15 +338,15 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
+     }
+     if (__syncthreads_or(any_miss)) {
+         for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+-        __threadfence_system();
++        STRATA_FENCE_SYSTEM_RELEASE();
+     } else if ((int) threadIdx.x < k) {
+-        __threadfence_system();
++        STRATA_FENCE_SYSTEM_RELEASE();
+     }
+     __syncthreads();
+     if (threadIdx.x == 0) {
+         *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+ #if defined(__HIPCC__)  // #697: HIP only; on RDNA4 the volatile store alone can sit in L2 until the stream syncs
+-        __threadfence_system();
++        STRATA_FENCE_SYSTEM_RELEASE();
+ #endif
+     }
+ }
+@@ -357,12 +358,12 @@ __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const
+                                               float* w_out, uint32_t* seq, uint32_t value) {
+     for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
+     if ((int) threadIdx.x < k) { ids_out[threadIdx.x] = ids[threadIdx.x]; w_out[threadIdx.x] = w[threadIdx.x]; }
+-    __threadfence_system();
++    STRATA_FENCE_SYSTEM_RELEASE();
+     __syncthreads();
+     if (threadIdx.x == 0) {
+-        __threadfence_system();
++        STRATA_FENCE_SYSTEM_RELEASE();
+         *(volatile uint32_t*) seq = value;
+-        __threadfence_system();
++        STRATA_FENCE_SYSTEM_RELEASE();
+     }
+ }
+ 
+diff --git a/engine/src/kernels/cuda/fused_gr.cu b/engine/src/kernels/cuda/fused_gr.cu
+index 8c9f022a5..28665a4c7 100644
+--- a/engine/src/kernels/cuda/fused_gr.cu
++++ b/engine/src/kernels/cuda/fused_gr.cu
+@@ -1,4 +1,5 @@
+ // src/kernels/cuda/fused_gr.cu - see include/strata/kernels/fused_gr.hpp.
++#include "strata/kernels/fence.cuh"
+ #include "strata/core/emulate.hpp"
+ #include "strata/core/sm75_series.hpp"
+ #include "strata/core/sm120_series.hpp"
+@@ -275,7 +276,7 @@ static_assert(2 * 16 == 32, "two up blocks per q8_1 group");
+ template <int BLOCKS_PER_Q8 = 2>
+ __device__ __forceinline__ void gr_q8_tail_n(const GrMulti& m, int d0) {
+     __shared__ int last;
+-    __threadfence();
++    STRATA_FENCE_RELEASE();
+     __syncthreads();
+     if (threadIdx.x == 0) {
+         unsigned* c = m.a[0].q8_cnt + d0 / 32;
+@@ -284,7 +285,7 @@ __device__ __forceinline__ void gr_q8_tail_n(const GrMulti& m, int d0) {
+     }
+     __syncthreads();
+     if (!last) return;
+-    __threadfence();
++    STRATA_FENCE_ACQUIRE();
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     if (warp >= m.T) return;
+     const int c0 = (d0 / 32) * 32;
+@@ -4942,7 +4943,7 @@ __device__ __forceinline__ bool grid_sync(unsigned* bar, unsigned long long tick
+     if (threadIdx.x == 0) {
+         int ab = 0;
+         const unsigned gen = __hip_atomic_load(&bar[32], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+-        __threadfence();
++        STRATA_FENCE_RELEASE();
+         const unsigned arrived = __hip_atomic_fetch_add(&bar[0], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+         if (arrived == NB - 1) {
+             __hip_atomic_store(&bar[0], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+@@ -4963,7 +4964,7 @@ __device__ __forceinline__ bool grid_sync(unsigned* bar, unsigned long long tick
+         s_abort = ab;
+     }
+     __syncthreads();
+-    __threadfence();
++    STRATA_FENCE_ACQUIRE();
+     return s_abort == 0;
+ #endif
+ }
+diff --git a/engine/src/kernels/cuda/verify_kernels.cu b/engine/src/kernels/cuda/verify_kernels.cu
+index 54eb99f88..fa6ae66b0 100644
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -2,6 +2,7 @@
+ //
+ // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
+ // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
++#include "strata/kernels/fence.cuh"
+ #include "strata/kernels/verify_kernels.hpp"
+ #include "strata/core/bw_dense_defaults.hpp"
+ #if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+@@ -858,10 +859,10 @@ void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* i
+     check("row_top_prob");
+ }
+ 
+-#if !defined(STRATA_HIP_GFX906)   // wave32 kernels (CUDA and RDNA HIP; wave64 gfx906 keeps the one-block kernels)
++// Multi-block head kernels: CUDA, RDNA HIP (#3264) and gfx906 (opt-in STRATA_MULTI_BLOCK_ARGMAX=1).
+ namespace {
+ 
+-#if defined(__HIPCC__)
++#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+ constexpr int kArgMaxBlocks = 128, kArgThreads = 256, kTopBlocks = 32;   // RDNA HIP (#3264): single-warp blocks, no block barrier
+ #else
+ constexpr int kArgMaxBlocks = 128, kArgThreads = 256, kTopBlocks = 8;
+@@ -925,12 +926,12 @@ __global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int
+     if (threadIdx.x == 0) {
+         pv[b] = bv;
+         pi[b] = bi;
+-        __threadfence();
++        STRATA_FENCE_RELEASE();
+         last = atomicAdd(counter, 1u) == (unsigned) (nb - 1);
+     }
+     __syncthreads();
+     if (!last) return;
+-    __threadfence();
++    STRATA_FENCE_ACQUIRE();
+     bv = __int_as_float(0xff800000);
+     bi = n;
+     if ((int) threadIdx.x < nb) {
+@@ -978,11 +979,11 @@ __global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int
+     for (int i = vt; i < n_vocab; i += 1024) s += __expf(l[i] - m);
+     for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+     if ((threadIdx.x & 31) == 0) parts[vt >> 5] = s;
+-    __threadfence();
++    STRATA_FENCE_RELEASE();
+     if (blockDim.x > 32) __syncthreads();
+     if (threadIdx.x != 0) return;
+     if (atomicAdd(&rows[row].counter, 1u) != (unsigned) (gridDim.x - 1)) return;
+-    __threadfence();
++    STRATA_FENCE_ACQUIRE();
+     float tot = 0.0f;
+     for (int w = 0; w < 32; ++w) tot += ((volatile const float*) parts)[w];
+     probs[row] = 1.0f / tot;
+@@ -1030,26 +1031,6 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
+         logits, n_vocab, ids, probs, (TopRow*) scratch);
+     check("row_top_prob_split");
+ }
+-#else
+-uint64_t argmax_rows_scratch_bytes(int) { return 0; }
+-void argmax_rows(const float*, int, int, void*, int32_t*, void*) {
+-    std::fprintf(stderr, "argmax_rows: not built for this backend\n");
+-    std::exit(1);
+-}
+-void argmax_rows_val_idx(const float*, int, int, int, void*, float*, int32_t*, void*) {
+-    std::fprintf(stderr, "argmax_rows_val_idx: not built for this backend\n");
+-    std::exit(1);
+-}
+-void argmax_merge_halves(const float*, const int32_t*, const float*, const int32_t*, int, int32_t*, void*) {
+-    std::fprintf(stderr, "argmax_merge_halves: not built for this backend\n");
+-    std::exit(1);
+-}
+-uint64_t row_top_prob_scratch_bytes(int) { return 0; }
+-void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void*,
+-                        void* stream) {
+-    row_top_prob(logits, n_rows, n_vocab, ids, probs, stream);
+-}
+-#endif
+ 
+ namespace {
+ // grid (kNonfiniteBlocks, rows): block b of row t scans [b * per_block, +per_block) and writes its own word.  The
+@@ -1090,7 +1071,12 @@ void or_u32_rows(uint32_t* dst, const uint32_t* src, int n, void* stream) {
+ 
+ bool multi_block_head_ops() {
+ #if defined(STRATA_HIP_GFX906)
+-    return false;
++    // gfx906: opt-in (STRATA_MULTI_BLOCK_ARGMAX=1)
++    static const bool on = [] {
++        const char* v = std::getenv("STRATA_MULTI_BLOCK_ARGMAX");
++        return v != nullptr && std::atoi(v) != 0;
++    }();
++    return on;
+ #else
+     static const int env = [] {
+         const char* v = std::getenv("STRATA_MULTI_BLOCK_ARGMAX");
+@@ -1114,7 +1100,7 @@ bool multi_block_head_ops() {
+ 
+ bool argmax_rows_wanted() {
+ #if defined(STRATA_HIP_GFX906)
+-    return false;
++    return multi_block_head_ops();
+ #else
+     static const int env = [] {
+         const char* v = std::getenv("STRATA_ARGMAX_ROWS");
+@@ -1610,7 +1596,7 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
+         counts[1] = n;
+         counts[2] = 0;
+         if (skip != nullptr) {
+-            __threadfence();
++            STRATA_FENCE_RELEASE();
+             *skip = ring;
+         }
+     }
+@@ -1820,7 +1806,7 @@ __global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n,
+             counts[2] = 0;
+         }
+     }
+-    __threadfence();
++    STRATA_FENCE_RELEASE();
+     __syncthreads();
+     if (i == 0) *skip = ring;
+ }
+diff --git a/engine/src/prefill/gemm.cu b/engine/src/prefill/gemm.cu
+index c0cf81185..0b34592ff 100644
+--- a/engine/src/prefill/gemm.cu
++++ b/engine/src/prefill/gemm.cu
+@@ -1582,6 +1582,7 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
+                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+            "cublasGemmEx f16 out");
+     }
++    if (f16_no_widen_) return;
+     static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
+     widen_rows_f16<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y, N, ldy, dbg_nan ? 1 : 0);
+     if (dbg_nan) {   // debug only: a sync per GEMM
+diff --git a/engine/src/prefill/kernels.cu b/engine/src/prefill/kernels.cu
+index 573c29b42..dd35fdbba 100644
+--- a/engine/src/prefill/kernels.cu
++++ b/engine/src/prefill/kernels.cu
+@@ -157,6 +157,7 @@ __global__ void gr_norm_rs_kernel(const float* __restrict__ R, const float* __re
+         if (xn16_lo) xn16_lo[xo + d] = bf_lo(v, h);
+     }
+ }
++template <bool Packed16>
+ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
+                                 const float* __restrict__ g, float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
+                                 int64_t T, uint16_t* __restrict__ mixed_h, uint16_t* __restrict__ mixed16_lo) {
+@@ -167,8 +168,15 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
+ #pragma unroll
+     for (int c = 0; c < HC; ++c) {
+         const int64_t j = t * D + c * N + d;
++        float gv;
++        if constexpr (Packed16) {
++            const __half2 h2 = reinterpret_cast<const __half2*>(g)[t * D + (c * N + d) / 2];
++            gv = (d & 1) ? __half2float(h2.y) : __half2float(h2.x);
++        } else {
++            gv = g[j];
++        }
+         const float x = R[j] * rs[t * HC + c] * w[c * N + d];   // gr_norm_kernel's value, bit for bit
+-        s = fmaf(x, sigm(g[j]), s);
++        s = fmaf(x, sigm(gv), s);
+     }
+     s /= (float) HC;
+     mixed[i] = s;
+@@ -2985,10 +2993,16 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
+ }
+ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
+               int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
+-    gr_mix_r_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
+-                                                                          mixed_h, mixed16_lo);
++    gr_mix_r_kernel<false><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
++                                                                                  mixed_h, mixed16_lo);
+     check("gr_mix_r");
+ }
++void gr_mix_r_h16(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
++                  int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
++    gr_mix_r_kernel<true><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
++                                                                                mixed_h, mixed16_lo);
++    check("gr_mix_r_h16");
++}
+ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
+               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
+ #if defined(__HIPCC__)
+diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
+index 20df4804c..3aae0fd39 100644
+--- a/engine/src/prefill/prefill.cpp
++++ b/engine/src/prefill/prefill.cpp
+@@ -1058,6 +1058,12 @@ inline bool gr_unfused() {
+     return v;
+ }
+ 
++// Opt-in STRATA_HC_MIX_H16=1: keep FP16-out up rows packed when m.f16_io is active and read halves directly in gr_mix_r_h16 (bitwise identical).
++inline bool hc_mix_h16() {
++    static const bool v = [] { const char* e = std::getenv("STRATA_HC_MIX_H16"); return e && e[0] == '1'; }();
++    return v;
++}
++
+ double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+ 
+ // STRATA_PF_ALLOC_TRACE=1 (diagnostic, no behaviour change; round 0216): the free-memory figure (cudaMemGetInfo) around the prompt path's
+@@ -5152,13 +5158,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+                                            m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+                     }
+                 }
+-                if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
++                const bool h16_skip = m.f16_io && hc_mix_h16() && !gr_unfused();
++                if (!upmixed) {
++                    m.gemm.set_f16_no_widen(h16_skip);
++                    if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) {
++                        m.gemm.set_f16_no_widen(false);
++                        return false;
++                    }
++                    m.gemm.set_f16_no_widen(false);
++                }
+                 pt.mark(kPfHcInj, cs);
+                 if (!hcd && !bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err, 0, m.xn16_lo, ldx != D ? ldx : 0, m.cs, xf16)) return false;
+                 pt.mark(kPfHcMix, cs);
+                 if (upmixed) {
+                 } else if (gr_unfused()) {
+                     gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
++                } else if (h16_skip) {
++                    gr_mix_r_h16(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
++                                 m.mixed_bf_lo);
+                 } else {
+                     gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
+                              m.mixed_bf_lo);
+-- 
+2.43.0
+

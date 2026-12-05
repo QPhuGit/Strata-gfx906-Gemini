@@ -182,6 +182,13 @@ With `strata::core::ink_auto_chunk` (automatic `chunk=2048`, `SWA KV ring=3072` 
   - **4K / 16K Prompt:** **`643.50 tok/s`** (`6.28 s`, **+9.5%**) / **`695.30 tok/s`** (`23.16 s`, **+5.5%**) with bundled 85-solution `rocBLAS 5.5.0.cd957402309` table.
 - **Docker Footprint:** **`2.31 GB` unpacked / `463 MB` compressed** (`4.7x` smaller than `hboyd2003`'s `2.19 GB` compressed while shipping both `strata` and `strata-inkling`).
 
+#### Release `v2.1.0` Verified on MI50 32 GB (Wave 3 Opt-In RO via `STRATA_G906_FAST_RO=1`, Default OFF = 100% Bitwise Parity)
+- **Default (`STRATA_G906_FAST_RO=0` / unset):** 100% identical to `v2.0.0` (`5/5` strict bitwise parity tests PASS, `0` VGPR spills across `native_mmvq.cu.o` and `iq_kernels.cu.o`).
+- **Opt-In Max Speed (`STRATA_G906_FAST_RO=1` — enables `steddyman` `DENSE=15`/`DOWN=1`, `MMVQ_IACC=7`/`IACC_XLDS=7`, `STRATA_PROMPT_ATTN_GFX906=1`):**
+  - **Chat Decode:** **`60.60 tok/s`** med (**`71.10`** peak, surpassing `D_hboyd_max_ro`'s `70.80` peak) | **Chat TTFT:** **`0.50 s`** (**-6.3%** vs `v2.0.0`, min `0.456 s`).
+  - **4K Prompt:** **`669.60 tok/s`** (`6.05 s`, **+4.1%** vs `v2.0.0`, beating `C_hboyd_matched` without MMQ).
+  - **16K Prompt:** **`731.90 tok/s`** (`22.00 s`, **+5.3%** vs `v2.0.0`, within **-0.5%** of `D_hboyd_max_ro`'s `735.70` without MMQ/repack).
+
 ## Environment Variables Reference (`STRATA_*` on AMD `gfx906`)
 
 All rounding-divergent (Wave 3) kernels are **OFF by default** so `v2.1.0` preserves **100% Bitwise Parity** out of the box. Individual sub-flags always override the master switch `STRATA_G906_FAST_RO`.
