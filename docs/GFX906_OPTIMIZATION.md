@@ -182,6 +182,55 @@ With `strata::core::ink_auto_chunk` (automatic `chunk=2048`, `SWA KV ring=3072` 
   - **4K / 16K Prompt:** **`643.50 tok/s`** (`6.28 s`, **+9.5%**) / **`695.30 tok/s`** (`23.16 s`, **+5.5%**) with bundled 85-solution `rocBLAS 5.5.0.cd957402309` table.
 - **Docker Footprint:** **`2.31 GB` unpacked / `463 MB` compressed** (`4.7x` smaller than `hboyd2003`'s `2.19 GB` compressed while shipping both `strata` and `strata-inkling`).
 
+## Environment Variables Reference (`STRATA_*` on AMD `gfx906`)
+
+All rounding-divergent (Wave 3) kernels are **OFF by default** so `v2.1.0` preserves **100% Bitwise Parity** out of the box. Individual sub-flags always override the master switch `STRATA_G906_FAST_RO`.
+
+### 1. Master Switch & Opt-In Rounding-Only (Wave 3 — Default OFF)
+
+| Variable | Default (`gfx906`) | Parity | Effect | Recommendation |
+| --- | --- | --- | --- | --- |
+| `STRATA_G906_FAST_RO` | `0` (OFF) | Rounding-only when `1` | Master switch enabling all Wave 3 opt-in RO kernels (`DENSE=15`, `DOWN=1`, `IACC=7`, `IACC_XLDS=7`, `PROMPT_ATTN=1`) unless individually overridden. | **`0`** for strict 100% bitwise reproducibility/testing; **`1`** for maximum daily throughput on Qwen3.8-Flash-Next. |
+| `STRATA_G906_DENSE` | `0` (`15` if `FAST_RO=1`) | Rounding-only | `steddyman` Wave64 dense GEMVs (`1`/`all`=Q6_K,Q4_K,Q5_K,IQ4_XS; or comma list) for `n_in <= 4096` (2560-input projections, heads). | **OFF** for strict parity; **ON (`1`)** via `STRATA_G906_FAST_RO=1` for peak decode speed. |
+| `STRATA_G906_DOWN` | `0` (`1` if `FAST_RO=1`) | Rounding-only | `steddyman` whole-block expert down-projection (`1`/`iq4nl` = IQ4_NL; `all`/`3` = IQ4_NL + Q2_0). | **OFF** for strict parity; **`1` (`iq4nl`)** via `FAST_RO=1` (keep Q2_0 off as it benches equal/slower). |
+| `STRATA_MMVQ_IACC` | `0` (`7` if `FAST_RO=1`) | Rounding-only | Integer-accumulating Wave64 MMVQ (`1`/`all`/`7`=Q6_K,Q4_K,Q5_K) covering `n_in = 6144` projections (`ssm_out`, `attn_output`, QSA out) skipped by `G906_DENSE`. | **OFF** for strict parity; **ON (`1`/`7`)** via `FAST_RO=1` (biggest win on `Q4_K`/`Q5_K`/`Q6_K` & 6144-wide projections). |
+| `STRATA_MMVQ_IACC_XLDS` | `0` (`7` if `FAST_RO=1`) | Rounding-only | Stages `Q8_1` activation columns in 64 KiB LDS for `STRATA_MMVQ_IACC`. | **ON (`1`)** whenever `STRATA_MMVQ_IACC` is enabled. |
+| `STRATA_PROMPT_ATTN_GFX906` | `0` (`1` if `FAST_RO=1`) | Rounding-only | Wave64 online-softmax QSA prompt attention (`qsa_prompt_attn_gfx906.cu`) without split-K scratch/merge. | Verify on your target 4K/16K context; override with `=0` if 4K/16K prefill benchmarks faster on the default path. |
+
+### 2. Bitwise-Exact Decode & Adaptive Swap (Wave 1 + Wave 2A — 100% Bitwise Parity)
+
+| Variable | Default (`gfx906`) | Parity | Effect | Recommendation |
+| --- | --- | --- | --- | --- |
+| `STRATA_MMVQ_MUL24` | **`1`** (ON) | **100% Bitwise-Exact** | Replaces quarter-rate `v_mul_lo_u32` scale products with full-rate `__mul24` (`v_mul_i32_i24`) in Q4_K/Q5_K/Q6_K MMVQ. | **ON (`1`, default)** — free speedup with 0 bit difference. |
+| `STRATA_MMVQ_Q6K_R4` | **`1`** (ON) | **100% Bitwise-Exact** | Uses `R=4` rows/wavefront for `Q6_K` matrices with `n_out >= 10240` at `T >= 2` (248K LM Head, GDN qkv, QSA q); paired with 2-op SWAR `sub32` (`0.91 ms` LM Head). | **ON (`1`, default)** — eliminates the LM Head bottleneck with 0 bit difference. |
+| `STRATA_MMVQ_WAVE_ROWS` | `1` | **100% Bitwise-Exact** | Forces `2` or `4` rows/wavefront across all MMVQ shapes. | Keep default **`1`** (let `STRATA_MMVQ_Q6K_R4=1` apply `R=4` selectively where it wins). |
+| `STRATA_MMVQ_XLDS` | `0` | **100% Bitwise-Exact** | Stages `Q8_1` activations in LDS for wave MMVQ calls with `T <= N` columns. | **ON (`4`)** for decode verify windows `T <= 4`. |
+| `STRATA_MMVQ_Q6X4` | `0` | **100% Bitwise-Exact** | Runs 4-lane `q6k_wave4_kernel` for `Q6_K` at `T <= N` (beats `IACC` at `T=1`). | **ON (`1`)** (`T=1` only; setting `>=2` drops occupancy on gfx906). |
+| `STRATA_GR_UP_OCC` | `0` | **100% Bitwise-Exact** | Occupancy-tuned `gr_up_fast_kernel` for hyper-connection up-projection. | **ON (`1`)**. |
+| `STRATA_MULTI_BLOCK_ARGMAX` | `0` | **100% Bitwise-Exact** | Multi-block `argmax_rows_kernel` & `row_top_prob_split_kernel` over 248K vocab logits. | **ON (`1`)** (avoids single-CU 26–30 GB/s bottleneck on MI50). |
+| `STRATA_HIP_ADAPT_KERNEL_COPY` | `0` | **100% Bitwise-Exact** | Copies adaptive expert swaps via mapped-read compute kernel instead of SDMA (`#884`), eliminating high-swap contention stalls. | **ON (`1`)** whenever `--adapt-async 1` is active on MI50. |
+| `STRATA_ADAPT_COPY_BLOCKS` | `64` | **100% Bitwise-Exact** | Caps the adaptive swap copy kernel grid so swaps do not starve the 48-layer verify graph or MTP draft stream. | **`16`** (or `8–16`) in production with `STRATA_HIP_ADAPT_KERNEL_COPY=1`. |
+| `STRATA_ADAPT_COPY_BATCH` | `0` | **100% Bitwise-Exact** | Launches a whole swap round in one batched kernel call (`copy_from_mapped_batch`). | **ON (`1`)** on single-GPU serve without `--adapt-overlap`. |
+
+### 3. Prefill FP16, rocBLAS Autotune & Host CPU Pool
+
+| Variable | Default (`gfx906`) | Parity | Effect | Recommendation |
+| --- | --- | --- | --- | --- |
+| `STRATA_HIP_PROMPT_F16` | `0` | Small FP16 rounding (KL ~0.049) | Runs 16-bit prompt GEMMs FP16-in / FP16-out through tuned `rocBLAS` (+34–37% prefill speedup). | **ON (`1`)** for production; **`0`** only for strict bitwise comparison. |
+| `STRATA_HC_MIX_H16` | `0` | Same as `PROMPT_F16` | Skips FP16→FP32 widen in hyper-connection prefill (safely gated on `m.f16_io`). | **ON (`1`)** when `STRATA_HIP_PROMPT_F16=1`. |
+| `STRATA_ROCBLAS_TUNING` | `/tuning` (Docker) | Exact/verified (`rel_l2 < 5e-5`) | Directory or file path for `rocBLAS` solution table (`gfx906-rocblas-5.5.0.cd957402309.txt` / `gfx906-inkling-hss-5.5.0.txt`). | Keep **`/tuning`** (bundled 60-CU `rocBLAS 5.5` tables seeded automatically in 0 s). |
+| `STRATA_AUTO_TUNE_ROCBLAS` | `defaults` (Docker) | Verified | Entrypoint mode: `defaults` (seed bundled 60-CU table), `1` (run `tune_rocblas` if missing), `0` (disable). | **`defaults`** on MI50/MI60/Pro VII (60 CUs); **`1`** once if using a custom ROCm/CU count. |
+| `STRATA_ROCBLAS_AUTOTUNE` | `0` (`strata-inkling`) | Verified (`rel_l2 < 1e-6`) | Inkling-2-Mini Part A runtime autotuner (`0`=load file, `1`=lazy, `2`=eager all shapes, supports negative `rocBLAS 5.5` solution IDs). | **`0`** with bundled `gfx906-inkling-hss-5.5.0.txt`; run `=2` once if changing ROCm version. |
+| `STRATA_DOT_X4` | `1` (Strata `>=0.2.23`) | **100% Bitwise-Exact** | 4-row batched CPU expert dot kernel when `>=2` tokens share an expert. | Leave **`1`** for `IQ3_S`; set **`0`** for **`Q4_K`/`UD-Q4_K_XL`** on pure AVX2 CPUs (e.g. Broadwell-EP) to avoid 11–24% CPU pool slowdown. |
+
+### 4. Diagnostics, Profiling & Memory Safety (`gfx906` + Resizable BAR)
+
+| Variable | Default | Effect | Recommendation |
+| --- | --- | --- | --- |
+| `STRATA_DECODE_TIMING` | `0` | Logs per-request `strata decode timing:` breakdown (`verify`, `GPU-reach`, `host`, `draft`, `swaps`). | **`0`** in production; **`1`** during benchmarking. |
+| `STRATA_VERIFY_PROFILE` | `0` | Logs per-stage GPU timestamps (`head`, `hc`, `VRAM hits`, `router`, `GDN`/`QSA`); disables some fusions (~6% slower). | **`0`** in production; **`1`** for profiling on **ROCm 7.14+** (never use on ROCm 6.1.2). |
+| `STRATA_HIP_VMM` | Engine default | Controls HIP Virtual Memory Management (`--kv-grow` / elastic KV). | **`0`** recommended on `gfx906` with Resizable BAR enabled (prevents stale UTCL2 TLB faults and `v0.2.26` `strata-q4-lite` `#7884` faults); use static `--kv-resident` instead. |
+
 ## Credits, Applied Repositories & Attribution
 
 This branch (`gfx906-opt-0.2.23`) combines original `gfx906` / Broadwell-EP engineering with carefully audited, **100% Bitwise-Exact (`0 ULP` / `0%` degradation)** ports from the following repositories and upstream contributions:

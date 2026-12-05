@@ -139,3 +139,8 @@ if(STRATA_HIP_GFX906)
   target_link_libraries(gfx906_qsa_query_swizzle_probe PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 endif()
 endmacro()
+
+if(STRATA_HIP_GFX906 AND STRATA_BUILD_TESTS)
+  add_executable(gfx906_qsa_prompt_attn_probe bench/gfx906_qsa_prompt_attn_probe.cpp)
+  target_link_libraries(gfx906_qsa_prompt_attn_probe PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+endif()
