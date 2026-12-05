@@ -118,6 +118,12 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
     return e;
 }
 #define cudaDeviceGetAttribute strata_device_get_attribute
+#ifndef cudaDevAttrIntegrated
+#define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
+#endif
+#ifndef cudaDevAttrKernelExecTimeout
+#define cudaDevAttrKernelExecTimeout hipDeviceAttributeKernelExecTimeout
+#endif
 #define cudaDeviceSynchronize hipDeviceSynchronize
 #define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
 #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
