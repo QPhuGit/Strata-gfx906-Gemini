@@ -91,6 +91,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
                           src/kernels/cuda/qsa_prompt_attn.cu
+                          src/kernels/cuda/qsa_prompt_attn_gfx906.cu
                           src/kernels/cuda/fused_gdn.cu
                           src/kernels/cuda/dequant_bf16.cu
                           src/kernels/cuda/qsa_select.cu
@@ -504,13 +505,37 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(tune_hipblaslt ../terminal/tools/hip/tune_hipblaslt.cpp)
     target_link_libraries(tune_hipblaslt PRIVATE hip::host roc::hipblas roc::hipblaslt)
   endif()
-  if(STRATA_ENABLE_HIP AND STRATA_ROCBLAS_AVAILABLE)
+  if(STRATA_HIP_GFX906 AND NOT STRATA_ENABLE_HIP)
+    find_package(hip CONFIG QUIET)
+    find_package(hipblas CONFIG QUIET)
+    find_package(rocblas CONFIG QUIET)
+    if(TARGET roc::rocblas)
+      set(STRATA_ROCBLAS_AVAILABLE ON)
+    endif()
+  endif()
+  if((STRATA_ENABLE_HIP OR STRATA_HIP_GFX906) AND STRATA_ROCBLAS_AVAILABLE)
     # the prompt path's rocBLAS solution table (STRATA_ROCBLAS_TUNING; tools/hip/tune_rocblas makes one)
     target_compile_definitions(strata_prefill PRIVATE STRATA_ROCBLAS_AVAILABLE=1)
     target_link_libraries(strata_prefill PRIVATE roc::rocblas)
 
     add_executable(tune_rocblas ../terminal/tools/hip/tune_rocblas.cpp)
-    target_link_libraries(tune_rocblas PRIVATE hip::host roc::rocblas)
+    if(TARGET hip::host)
+      target_link_libraries(tune_rocblas PRIVATE hip::host roc::rocblas)
+    else()
+      target_link_libraries(tune_rocblas PRIVATE ${_strata_gpu_runtime_target} roc::rocblas)
+    endif()
+    if(STRATA_BUILD_TESTS AND STRATA_HIP_GFX906 AND NOT STRATA_ENABLE_HIP AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/prefill_rocblas_gemm.cpp")
+      add_executable(hip_prefill_rocblas_gemm tests/hip/prefill_rocblas_gemm.cpp)
+      target_compile_definitions(hip_prefill_rocblas_gemm PRIVATE HIPBLAS_V2)
+      target_include_directories(hip_prefill_rocblas_gemm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
+      if(TARGET roc::hipblas)
+        target_link_libraries(hip_prefill_rocblas_gemm PRIVATE strata_prefill ${_strata_gpu_runtime_target} roc::rocblas roc::hipblas)
+      else()
+        target_link_libraries(hip_prefill_rocblas_gemm PRIVATE strata_prefill ${_strata_gpu_runtime_target} roc::rocblas)
+      endif()
+      add_test(NAME hip_prefill_rocblas_gemm COMMAND hip_prefill_rocblas_gemm)
+      set_tests_properties(hip_prefill_rocblas_gemm PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    endif()
   endif()
 
   # the prompt path's K/V append under KV streaming, both ways (the kernel's own stores to the host copy against the

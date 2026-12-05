@@ -1,0 +1,351 @@
+From 7d3486f84a8621be7840f6f683b607df370928b1 Mon Sep 17 00:00:00 2001
+From: Quoc Phu <n.quocphu@gmail.com>
+Date: Fri, 4 Dec 2026 13:27:18 +0700
+Subject: [PATCH 09/11] gfx906(v0.2.23): Wave 2A bitwise-exact - adapt-copy,
+ draft-copy batch/blocks cap, qsa/verify unroll hints (5/5 parity)
+
+---
+ engine/include/strata/kernels/elementwise.hpp |   4 +-
+ engine/src/core/mtp.cpp                       |   2 +-
+ engine/src/core/verify.cpp                    |   2 +-
+ engine/src/kernels/cuda/elementwise.cu        |  47 +++++++-
+ engine/src/kernels/cuda/native_qsa.cu         |   6 +
+ engine/src/kernels/cuda/verify_kernels.cu     |  15 ++-
+ engine/src/program/generate.cpp               | 106 +++++++++++++++---
+ 7 files changed, 161 insertions(+), 21 deletions(-)
+
+diff --git a/engine/include/strata/kernels/elementwise.hpp b/engine/include/strata/kernels/elementwise.hpp
+index be7567b64..e1f50a4ab 100644
+--- a/engine/include/strata/kernels/elementwise.hpp
++++ b/engine/include/strata/kernels/elementwise.hpp
+@@ -101,7 +101,9 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream);
+ /// Plan v0.3 P3 token graph: copy `n` floats from MAPPED pinned host memory (`src` is its device pointer) into
+ /// device memory with a kernel, so the handoff stays on the compute queue (a memcpy node is a copy-engine
+ /// operation, which WDDM submits separately and which measured 67 flushes per token).
+-void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream);
++void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream, int max_blocks = 64);
++void copy_from_mapped_batch(float* const* dst, const float* const* src, const int64_t* n, int count, void* stream,
++                            int max_blocks = 64);
+ /// `rows` rows of `width` floats from mapped memory, except the rows listed in hit_rows[0, *count) (device),
+ /// which are written +0.0 instead (a verify window's GPU-computed entries: the pool leaves zeros there).
+ /// multi-GPU: dst[rows[r] * width ..] = src[r * width ..] for r < n (float4; dst may be mapped host memory).
+diff --git a/engine/src/core/mtp.cpp b/engine/src/core/mtp.cpp
+index a2f3fe1e3..c38c493c9 100644
+--- a/engine/src/core/mtp.cpp
++++ b/engine/src/core/mtp.cpp
+@@ -620,7 +620,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
+         prio = cudaStreamCreateWithPriority(&cs_, cudaStreamNonBlocking, prio_hi) == cudaSuccess;
+     cudaGetLastError();
+ #endif
+-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)   // gfx906 too (opt-in)
+     // engine-latency, STRATA_MTP_HIP_PRIO (default on gfx1200/gfx1201, =1 elsewhere opt-in, =0 off): the draft stream at the
+     // highest priority.  ROCm hands out hardware queues per priority (GPU_MAX_HW_QUEUES per level), so the drafter gets a
+     // queue of its own: its round no longer waits behind the commit graph that the verifier's stream launched just before
+diff --git a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+index 6ebb450aa..068390f6a 100644
+--- a/engine/src/core/verify.cpp
++++ b/engine/src/core/verify.cpp
+@@ -384,7 +384,7 @@ bool env_nonzero(const char* name) {
+ }
+ std::atomic<bool> g_mk_off{false};
+ bool g_megakernel() {
+-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)   // gfx906 too (opt-in)
+     static const bool on = [] {
+         const char* v = std::getenv("STRATA_MEGAKERNEL");
+         return v != nullptr && std::atoi(v) != 0;
+diff --git a/engine/src/kernels/cuda/elementwise.cu b/engine/src/kernels/cuda/elementwise.cu
+index e06f79181..3038ea903 100644
+--- a/engine/src/kernels/cuda/elementwise.cu
++++ b/engine/src/kernels/cuda/elementwise.cu
+@@ -297,18 +297,61 @@ void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* ds
+     copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
+         (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value);
+ }
+-void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
++void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream, int max_blocks) {
+     if (n <= 0) return;
+     if ((n & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
+         std::fprintf(stderr, "copy_from_mapped: n must be a multiple of 4 and both pointers 16-byte aligned\n");
+         std::exit(1);
+     }
+     const int64_t n4 = n / 4;
+-    const int blocks = (int) ((n4 + 255) / 256 < 64 ? (n4 + 255) / 256 : 64);
++    const int64_t cap = max_blocks < 1 ? 1 : max_blocks;
++    const int blocks = (int) ((n4 + 255) / 256 < cap ? (n4 + 255) / 256 : cap);
+     copy_from_mapped_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, n4);
+     check_launch("copy_from_mapped");
+ }
+ 
++constexpr int kMappedBatch = 64;
++struct MappedCopyBatch {
++    float4* dst[kMappedBatch];
++    const float4* src[kMappedBatch];
++    int64_t n4[kMappedBatch];
++    int count;
++};
++__global__ void copy_from_mapped_batch_kernel(MappedCopyBatch a) {
++    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, st = (int64_t) gridDim.x * blockDim.x;
++    for (int c = 0; c < a.count; ++c) {
++        float4* __restrict__ d = a.dst[c];
++        const volatile float4* s = (const volatile float4*) a.src[c];
++        for (int64_t i = i0; i < a.n4[c]; i += st) {
++            const float4 v = const_cast<const float4*>(s)[i];
++            d[i] = v;
++        }
++    }
++}
++void copy_from_mapped_batch(float* const* dst, const float* const* src, const int64_t* n, int count, void* stream,
++                            int max_blocks) {
++    const int64_t cap = max_blocks < 1 ? 1 : max_blocks;
++    for (int c0 = 0; c0 < count; c0 += kMappedBatch) {
++        MappedCopyBatch a{};
++        int64_t most = 0;
++        for (int c = c0; c < count && a.count < kMappedBatch; ++c) {
++            if ((n[c] & 3) != 0 || ((uintptr_t) dst[c] & 15) != 0 || ((uintptr_t) src[c] & 15) != 0) {
++                std::fprintf(stderr, "copy_from_mapped_batch: n must be a multiple of 4 and both pointers 16-byte aligned\n");
++                std::exit(1);
++            }
++            a.dst[a.count] = (float4*) dst[c];
++            a.src[a.count] = (const float4*) src[c];
++            a.n4[a.count] = n[c] / 4;
++            most = a.n4[a.count] > most ? a.n4[a.count] : most;
++            ++a.count;
++        }
++        if (most == 0) continue;
++        const int blocks = (int) ((most + 255) / 256 < cap ? (most + 255) / 256 : cap);
++        copy_from_mapped_batch_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(a);
++        check_launch("copy_from_mapped_batch");
++    }
++}
++
+ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
+                                         const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
+                                         float* w_out, uint32_t* seq) {
+diff --git a/engine/src/kernels/cuda/native_qsa.cu b/engine/src/kernels/cuda/native_qsa.cu
+index 2e2e1e6bf..f12e38db9 100644
+--- a/engine/src/kernels/cuda/native_qsa.cu
++++ b/engine/src/kernels/cuda/native_qsa.cu
+@@ -48,6 +48,9 @@ __global__ void norm(const float* input, const float* __restrict__ gamma, float*
+     const std::size_t row_offset = std::size_t(blockIdx.x) * n_cols;
+     input += row_offset; output += row_offset;
+     float partial = 0.0f;
++#if defined(STRATA_HIP_GFX906)
++#pragma unroll 4   // gfx906: a thread's loads in flight together (the same sum order)
++#endif
+     for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize) {
+         const float x = input[col];
+         partial += x * x;
+@@ -63,6 +66,9 @@ __global__ void norm(const float* input, const float* __restrict__ gamma, float*
+     partial = warp_sum(partial);
+     const float mean = partial / n_cols;
+     const float scale = rsqrtf(mean + epsilon);
++#if defined(STRATA_HIP_GFX906)
++#pragma unroll 4
++#endif
+     for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize)
+         output[col] = scale * input[col] * gamma[col];
+ }
+diff --git a/engine/src/kernels/cuda/verify_kernels.cu b/engine/src/kernels/cuda/verify_kernels.cu
+index fa6ae66b0..4416289e4 100644
+--- a/engine/src/kernels/cuda/verify_kernels.cu
++++ b/engine/src/kernels/cuda/verify_kernels.cu
+@@ -113,6 +113,9 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
+     float acc[MAX_T];
+ #pragma unroll
+     for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
++#if defined(STRATA_HIP_GFX906)
++    constexpr int AB_UNROLL = MAX_T <= 2 ? 5 : 2;
++#endif
+     if (fast != 0 && n == 2560) {
+         // BW-DENSE (STRATA_SMALL_UNR bit 1): the same ten passes (j = lane + 32 jj, all < n / 8 = 320) with a constant trip count, so the
+         // compiler can issue the weight and activation loads of several passes before the first FMA chain; the same FMAs in the same
+@@ -139,7 +142,10 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
+                 acc[t] = a;
+             }
+         }
+-    } else
++    } else {
++#if defined(STRATA_HIP_GFX906)
++#pragma unroll AB_UNROLL
++#endif
+     for (int j = lane; j < n / 8; j += 32) {
+         const uint4 wv = __ldg(w4 + j);
+         const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+@@ -160,6 +166,7 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
+             acc[t] = a;
+         }
+     }
++    }
+ #pragma unroll
+     for (int t = 0; t < MAX_T; ++t) {
+         if (!EXACT_T && t >= T) break;
+@@ -739,6 +746,9 @@ __global__ void mtp_select_kernel(const float* __restrict__ R_src, int64_t strid
+                                   const int32_t* __restrict__ row_dev, float* __restrict__ R_dst,
+                                   int32_t* __restrict__ tok_dst, int32_t* out, int j, const float* probs, float* out_p) {
+     const int row = *row_dev;
++#if defined(STRATA_HIP_GFX906)
++#pragma unroll 8
++#endif
+     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < stride; i += (int64_t) gridDim.x * blockDim.x)
+         R_dst[i] = R_src[(size_t) row * stride + i];
+     __syncthreads();
+@@ -917,6 +927,9 @@ __global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int
+     const int lo = b * per_block, hi = min(n, lo + per_block);
+     float bv = __int_as_float(0xff800000);   // -inf
+     int bi = n;
++#if defined(STRATA_HIP_GFX906)
++#pragma unroll 8
++#endif
+     for (int v = lo + (int) threadIdx.x; v < hi; v += (int) blockDim.x) {
+         const float s = l[v];
+         if (s > bv) { bv = s; bi = v; }
+diff --git a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+index af2724f6a..8a0fd7222 100644
+--- a/engine/src/program/generate.cpp
++++ b/engine/src/program/generate.cpp
+@@ -605,25 +605,98 @@ bool pin_blobs_on() {
+ // AND SDMA together (any one off avoids it; the barrier packet that never passes is a ROCm-side problem, #884).  This keeps
+ // the swaps off SDMA without turning SDMA off for the prompt read (HSA_ENABLE_SDMA=0 costs 10-24% of it).  Needs the source to
+ // be mapped, 16-byte aligned memory (the registered arena); anything else takes the normal cudaMemcpyAsync.
+-cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_t st) {
+-#if defined(STRATA_USE_HIP)
+-    static const bool kernel = [] {
++bool adapt_kernel_copy_on() {
++    static const bool on = [] {
+         const char* e = std::getenv("STRATA_HIP_ADAPT_KERNEL_COPY");
+-        const bool on = e != nullptr && e[0] == '1';
+-        if (on) std::fprintf(stderr, "strata: STRATA_HIP_ADAPT_KERNEL_COPY=1: adaptive swaps copy with a kernel, not SDMA (#884)\n");
+-        return on;
++        const bool v = e != nullptr && e[0] == '1';
++        if (v) std::fprintf(stderr, "strata: STRATA_HIP_ADAPT_KERNEL_COPY=1: adaptive swaps copy with a kernel, not SDMA (#884)\n");
++        return v;
+     }();
+-    if (kernel && bytes % 16 == 0 && ((uintptr_t) src & 15) == 0 && ((uintptr_t) dst & 15) == 0) {
+-        void* dsrc = nullptr;
+-        if (cudaHostGetDevicePointer(&dsrc, const_cast<void*>(src), 0) == cudaSuccess && dsrc != nullptr) {
+-            strata::kernels::copy_from_mapped((float*) dst, (const float*) dsrc, (int64_t) (bytes / 4), (void*) st);
+-            return cudaGetLastError();
++    return on;
++}
++int adapt_copy_blocks() {
++    static const int blocks = [] {
++        const char* e = std::getenv("STRATA_ADAPT_COPY_BLOCKS");
++        const int v = e != nullptr ? std::atoi(e) : 0;
++        return v > 0 ? v : 64;
++    }();
++    return blocks;
++}
++bool adapt_copy_batch_on() {
++    static const bool on = [] {
++        const char* e = std::getenv("STRATA_ADAPT_COPY_BATCH");
++        return e != nullptr && e[0] == '1';
++    }();
++    return on && adapt_kernel_copy_on();
++}
++cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_t st) {
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
++    const bool kernel = adapt_kernel_copy_on();
++    const int copy_blocks = adapt_copy_blocks();
++    static std::atomic<int64_t> n_by[5];
++    auto tally = [&](int k) {
++        if (k > 0 && n_by[k].load(std::memory_order_relaxed) == 0)
++            std::fprintf(stderr, "strata: adaptive kernel copy: first fallback (%s): %zu bytes, src %p, dst %p\n",
++                         k == 1 ? "size not a multiple of 16" : k == 2 ? "src not 16-byte aligned"
++                         : k == 3 ? "dst not 16-byte aligned" : "src not mapped", bytes, src, dst);
++        const int64_t total = n_by[0].load() + n_by[1].load() + n_by[2].load() + n_by[3].load() + n_by[4].load() + 1;
++        n_by[k].fetch_add(1, std::memory_order_relaxed);
++        if (total % 100000 == 0)
++            std::fprintf(stderr, "strata: adaptive kernel copy: %lld copies, %lld kernel, fallbacks size %lld src %lld "
++                         "dst %lld unmapped %lld\n", (long long) total, (long long) n_by[0].load(), (long long) n_by[1].load(),
++                         (long long) n_by[2].load(), (long long) n_by[3].load(), (long long) n_by[4].load());
++    };
++    if (kernel) {
++        const int why = bytes % 16 != 0 ? 1 : ((uintptr_t) src & 15) != 0 ? 2 : ((uintptr_t) dst & 15) != 0 ? 3 : 0;
++        if (why == 0) {
++            void* dsrc = nullptr;
++            if (cudaHostGetDevicePointer(&dsrc, const_cast<void*>(src), 0) == cudaSuccess && dsrc != nullptr) {
++                tally(0);
++                strata::kernels::copy_from_mapped((float*) dst, (const float*) dsrc, (int64_t) (bytes / 4), (void*) st,
++                                                 copy_blocks);
++                return cudaGetLastError();
++            }
++            (void) cudaGetLastError();
++            tally(4);
++        } else {
++            tally(why);
+         }
+-        (void) cudaGetLastError();   // not registered / not mapped: the ordinary copy
+     }
+ #endif
+     return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st);
+ }
++cudaError_t adapt_copy_h2d_batch(void* const* dst, const void* const* src, const size_t* bytes, size_t n, cudaStream_t st) {
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
++    std::vector<float*> kd;
++    std::vector<const float*> ks;
++    std::vector<int64_t> kn;
++    std::vector<size_t> rest;
++    for (size_t i = 0; i < n; ++i) {
++        void* dsrc = nullptr;
++        if (bytes[i] % 16 == 0 && ((uintptr_t) src[i] & 15) == 0 && ((uintptr_t) dst[i] & 15) == 0 &&
++            cudaHostGetDevicePointer(&dsrc, const_cast<void*>(src[i]), 0) == cudaSuccess && dsrc != nullptr) {
++            kd.push_back((float*) dst[i]);
++            ks.push_back((const float*) dsrc);
++            kn.push_back((int64_t) (bytes[i] / 4));
++        } else {
++            (void) cudaGetLastError();
++            rest.push_back(i);
++        }
++    }
++    if (!kd.empty()) {
++        strata::kernels::copy_from_mapped_batch(kd.data(), ks.data(), kn.data(), (int) kd.size(), (void*) st,
++                                                adapt_copy_blocks());
++        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
++    }
++    for (const size_t i : rest)
++        if (const cudaError_t e = adapt_copy_h2d(dst[i], src[i], bytes[i], st); e != cudaSuccess) return e;
++    return cudaSuccess;
++#else
++    for (size_t i = 0; i < n; ++i)
++        if (const cudaError_t e = adapt_copy_h2d(dst[i], src[i], bytes[i], st); e != cudaSuccess) return e;
++    return cudaSuccess;
++#endif
++}
+ int pin_blobs(std::vector<std::pair<uintptr_t, uintptr_t>> r, std::vector<void*>& live) {
+     int failed = 0;   // ranges left pageable (a copy from them still works, through the driver's staging)
+ #if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
+@@ -15425,6 +15498,7 @@ int main(int argc, char** argv) {
+             bool main_live = false;
+             // STRATA_DMA_BATCH (F12): the main device's copies as one cudaMemcpyBatchAsync (mode 0: one each)
+             const int dma_mode = multi_gpu ? 0 : strata::core::dma_batch_mode();
++            const bool kbatch = !multi_gpu && !aov && adapt_copy_batch_on();
+             std::vector<void*> cp_dst;
+             std::vector<const void*> cp_src;
+             std::vector<size_t> cp_bytes;
+@@ -15444,7 +15518,7 @@ int main(int argc, char** argv) {
+                 const int stn = multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the layer's own cache
+                 GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
+                 const strata::core::OnDevice on(gs ? gs->dev : -1);
+-                if (dma_mode != 0 && slot >= 0 && b != nullptr) {
++                if ((dma_mode != 0 || kbatch) && slot >= 0 && b != nullptr) {
+                     cp_dst.push_back(xcache.device_slot(slot));
+                     cp_src.push_back(b);
+                     cp_bytes.push_back((size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer));
+@@ -15486,8 +15560,10 @@ int main(int argc, char** argv) {
+                 for (const Swap& s : swaps) drive.d.res_dirty_idx.push_back((int32_t) (s.layer * g.n_expert + s.out));
+                 drive.d.res_dirty = true;
+             }
+-            if (!cp_dst.empty() && strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
+-                                                            adapt_stream, dma_mode) != cudaSuccess) {
++            if (!cp_dst.empty() &&
++                (kbatch ? adapt_copy_h2d_batch(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(), adapt_stream)
++                        : strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
++                                                   adapt_stream, dma_mode)) != cudaSuccess) {
+                 std::fprintf(stderr, "strata serve: adaptive swap copy failed (batched): %s\n",
+                              cudaGetErrorString(cudaGetLastError()));
+                 return false;
+-- 
+2.43.0
+

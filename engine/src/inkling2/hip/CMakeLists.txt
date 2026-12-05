@@ -4,7 +4,11 @@
 # MIT License - Copyright (c) 2026 Niko1221 and the Strata contributors.
 
 if(NOT DEFINED STRATA_HIP_ARCHS OR "${STRATA_HIP_ARCHS}" STREQUAL "")
-  set(STRATA_HIP_ARCHS "gfx1200;gfx1201;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1170;gfx1171;gfx1172;gfx1250;gfx1030;gfx1031;gfx1032")
+  if(STRATA_HIP_GFX906)
+    set(STRATA_HIP_ARCHS "gfx906")
+  else()
+    set(STRATA_HIP_ARCHS "gfx1200;gfx1201;gfx1100;gfx1101;gfx1102;gfx1103;gfx1150;gfx1151;gfx1152;gfx1153;gfx1170;gfx1171;gfx1172;gfx1250;gfx1030;gfx1031;gfx1032")
+  endif()
 endif()
 
 # Locate hipcc / AMD clang++ if not already configured by top-level hip_backend.cmake
@@ -41,6 +45,9 @@ set(_ink_hip_inc
 )
 
 set(_ink_hip_extra_flags "")
+if(STRATA_HIP_GFX906)
+  list(APPEND _ink_hip_extra_flags "-DSTRATA_HIP_GFX906=1")
+endif()
 set(_ink_rocm_root "")
 if(DEFINED STRATA_ROCM_PATH AND NOT "${STRATA_ROCM_PATH}" STREQUAL "")
   set(_ink_rocm_root "${STRATA_ROCM_PATH}")
@@ -107,6 +114,7 @@ add_custom_command(
           "${CMAKE_CURRENT_SOURCE_DIR}/../ink_elastic_sec4.hpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/../../../include/strata/core/vmm.hpp"
           "${CMAKE_CURRENT_SOURCE_DIR}/../../core/vmm.cpp"
+          "${CMAKE_CURRENT_SOURCE_DIR}/../../../include/strata/core/ink_chunk.hpp"
   COMMENT "Compiling strata-inkling multi-gen HIP backend (${STRATA_HIP_ARCHS})"
   VERBATIM
 )
@@ -133,3 +141,77 @@ endif()
 target_compile_definitions(strata-inkling PRIVATE INKLING_ENABLE_HIP=1)
 target_link_libraries(strata-inkling PRIVATE strata_inkling_hip)
 target_link_libraries(strata_inkling_hip PUBLIC strata_inkling_core)
+
+# Standalone HIP Parity & Microbenchmark Suites (ink_hip_test + ink_hip_gguf_types_test for 6 GSQ-RCO IQ3_S types)
+if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_test.hip.cpp")
+  set(_ink_hip_test_src "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_test.hip.cpp")
+  set(_ink_hip_test_obj "${CMAKE_CURRENT_BINARY_DIR}/ink_hip_test${CMAKE_CXX_OUTPUT_EXTENSION}")
+  add_custom_command(
+    OUTPUT "${_ink_hip_test_obj}"
+    COMMAND "${STRATA_HIP_CXX}" -x hip -c -O3 -std=c++20
+            ${_ink_hip_arch_flags} ${_ink_hip_extra_flags} ${_ink_hip_inc}
+            -DINKLING_ENABLE_HIP=1 -Wall -Wextra -Wno-unused-function -Wno-unused-result
+            "${_ink_hip_test_src}" -o "${_ink_hip_test_obj}"
+    DEPENDS "${_ink_hip_test_src}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_common.hip.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_codecs.hip.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_iq_codecs.hip.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_rdna2_gemm.hip.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_ops.hip.h"
+    COMMENT "Compiling ink_hip_test (${STRATA_HIP_ARCHS})"
+    VERBATIM
+  )
+  add_executable(ink_hip_test "${_ink_hip_test_obj}")
+  set_target_properties(ink_hip_test PROPERTIES LINKER_LANGUAGE CXX)
+  if(DEFINED STRATA_HIP_RUNTIME_LIB AND NOT "${STRATA_HIP_RUNTIME_LIB}" STREQUAL "")
+    target_link_libraries(ink_hip_test PRIVATE "${STRATA_HIP_RUNTIME_LIB}")
+  elseif(TARGET hip::host)
+    target_link_libraries(ink_hip_test PRIVATE hip::host)
+  elseif(_ink_amdhip64)
+    target_link_libraries(ink_hip_test PRIVATE "${_ink_amdhip64}")
+  endif()
+  if(UNIX)
+    target_link_libraries(ink_hip_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+  endif()
+endif()
+
+if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_gguf_types_test.hip.cpp")
+  set(_ink_hip_gguf_src "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_gguf_types_test.hip.cpp")
+  set(_ink_hip_gguf_obj "${CMAKE_CURRENT_BINARY_DIR}/ink_hip_gguf_types_test${CMAKE_CXX_OUTPUT_EXTENSION}")
+  add_custom_command(
+    OUTPUT "${_ink_hip_gguf_obj}"
+    COMMAND "${STRATA_HIP_CXX}" -x hip -c -O3 -std=c++20
+            ${_ink_hip_arch_flags} ${_ink_hip_extra_flags} ${_ink_hip_inc}
+            "-I${CMAKE_CURRENT_SOURCE_DIR}/../../quant"
+            -DINKLING_ENABLE_HIP=1 -Wall -Wextra -Wno-unused-function -Wno-unused-result
+            "${_ink_hip_gguf_src}" -o "${_ink_hip_gguf_obj}"
+    DEPENDS "${_ink_hip_gguf_src}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_common.hip.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_codecs.hip.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/ink_hip_iq_codecs.hip.h"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../cuda/ink_iq_grids.cuh"
+    COMMENT "Compiling ink_hip_gguf_types_test (6 GSQ-RCO IQ3_S + 10 GGUF types, ${STRATA_HIP_ARCHS})"
+    VERBATIM
+  )
+  add_executable(ink_hip_gguf_types_test
+    "${_ink_hip_gguf_obj}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../quant/dequant.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../quant/types.cpp"
+  )
+  target_include_directories(ink_hip_gguf_types_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../../include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../quant"
+  )
+  set_target_properties(ink_hip_gguf_types_test PROPERTIES LINKER_LANGUAGE CXX)
+  if(DEFINED STRATA_HIP_RUNTIME_LIB AND NOT "${STRATA_HIP_RUNTIME_LIB}" STREQUAL "")
+    target_link_libraries(ink_hip_gguf_types_test PRIVATE "${STRATA_HIP_RUNTIME_LIB}")
+  elseif(TARGET hip::host)
+    target_link_libraries(ink_hip_gguf_types_test PRIVATE hip::host)
+  elseif(_ink_amdhip64)
+    target_link_libraries(ink_hip_gguf_types_test PRIVATE "${_ink_amdhip64}")
+  endif()
+  if(UNIX)
+    target_link_libraries(ink_hip_gguf_types_test PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+  endif()
+  add_test(NAME ink_hip_gguf_types_test COMMAND ink_hip_gguf_types_test)
+endif()

@@ -1,3 +1,16 @@
+> This fork extends upstream **Strata v0.2.23** with general AMD HIP & `gfx906` (Radeon Pro VII / Radeon VII / Instinct MI50 16 GB & 32 GB / MI60) Wave64 DLOPS, dynamic `librocblas` Tensile FP16 MoE prefill, `DFlash 2` Wave64 speculative decoding, pinned hybrid RAM DMA, hoisted GSQ-RCO (`IQ3_S` / `IQ4_NL` / `Q2_0`) `fdot2` kernels, and NUMA-aware AVX2 host optimizations — **with zero 16 GB / MI50 hardcoding, automatic GPU/ISA rollback, and strict 100% Bitwise Parity / 0% Quality Degradation**.
+>
+> - **Parity Verified (`100% PASS`):** `22/22` CTest parity suite (`20/20` Qwen GPU + AVX2 + `ink_host_sk_test` + `ink_hip_gguf_types_test`), `ink_hip_test OVERALL: PASS`, `--selfcheck --verify-hash PASS`, and `DFlash 2` `--spec-check` (`RESULT: identical`, `max|dlogit| = 0`).
+> - **Inkling-2-Mini Highlights (`gfx906` 150W, `FP16 KV`):** `GSQ-RCO IQ3_S` `359.4 ppts` prefill (`5.58x`) / `41.3 tok/s` plain / **`43.5 tok/s` (`45.4` peak)** with `DFlash 2`; `SQ-15` `358.4 ppts` (`4.42x`) / `44.9 tok/s` plain / **`46.6 tok/s` (`46.9` peak)** with `DFlash 2`; `SQ-20` Hybrid `368.2 ppts` (`2.90x`) / `14.6–16.8 tps` (`3.17x`).
+> - **Instinct MI50 32 GB Highlights (`100% VRAM`, `FP16 KV`, Auto `chunk=2048` + Part A rocBLAS Autotune):** `SQ-20` **`51.4 tok/s`** plain / **`55.1 tok/s`** `DFlash 2` (**`67.4 tok/s`** JSON peak) and **`567.1 ppts`** @ 4K / **`551.0 ppts`** @ 8K prefill (**`633.1 ppts`** @ `--chunk 4096`, `3.0x` tiled `fdot2` FlashAttn, `64/64` long-prompt parity); `SQ-15` **`568.7 ppts`** / **`47.6 tok/s`**; `IQ3_S` **`567.8 ppts`** / **`44.7 tok/s`** (`fallbacks=0, rollbacks=0`).
+> - **Qwen3.8-Flash-Next Highlights (`strata 0.1.70`, `IQ3_S`, `--kv int8`):** Up to **`69.0 tok/s`** chat (`60.4` med) / **`643.5`** 4K / **`695.3 tok/s`** 16K (**100% bitwise-exact default**), or up to **`71.1 tok/s`** chat (`0.50 s` TTFT) / **`669.6`** 4K / **`731.9 tok/s`** 16K with opt-in **`STRATA_G906_FAST_RO=1`** (`0` VGPR spill, **`463 MB`** slim Ubuntu 24.04 + ROCm 7.14 Docker image)
+> - **Full Build Guide, ISA Audit & Benchmarks:** See [**`docs/GFX906_OPTIMIZATION.md`**](docs/GFX906_OPTIMIZATION.md).
+> - **Docker Hub (`qphu/strata-gfx906-gemini`) & Manual Build Guide:** Ultra-slim `463 MB` Ubuntu 24.04 + ROCm 7.14 image shipping both `strata` (Qwen) & `strata-inkling` (Inkling-2-Mini) — see [`docs/DOCKER_GFX906.md`](docs/DOCKER_GFX906.md) & `tools/docke>
+> **General AMD HIP & Vega 20 (`gfx906`) Unified Build — Strata v0.2.23 (`strata 0.1.70` + `strata-inkling 0.1.70`)**
+> - *Optimization engineering & ISA analysis developed with **Gemini Argon and Neon**.*
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">

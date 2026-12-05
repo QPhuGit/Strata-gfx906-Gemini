@@ -262,7 +262,7 @@ __global__ void __launch_bounds__(128, 2) k_r9700_flash_swa_gqa_prefill_fused(
         RelScratch rel;
     };
     __shared__ KvBuf kv;
-    __shared__ alignas(16) half_t sP[BQ * LDP];
+    __shared__ __align__(16) half_t sP[BQ * LDP];
 
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
