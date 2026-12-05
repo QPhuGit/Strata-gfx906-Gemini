@@ -1532,7 +1532,7 @@ int down_chunk(bool staged, int* tile_out) {
 #if STRATA_GR_FAST_BUILD
 __global__ void __launch_bounds__(THREADS) gr_norm_fast_kernel(GrMulti m);   // below, with the AMD fast path
 __global__ void __launch_bounds__(THREADS) gr_up_fast_kernel(GrMulti m);
-#if defined(STRATA_HIP_GFX906)
+#if defined(STRATA_HIP_GFX906) && !defined(STRATA_KV_FP8)
 template <int MT>
 __global__ void __launch_bounds__(THREADS) __attribute__((amdgpu_waves_per_eu(3))) gr_up_occ_kernel(GrMulti m);
 template <int MT>

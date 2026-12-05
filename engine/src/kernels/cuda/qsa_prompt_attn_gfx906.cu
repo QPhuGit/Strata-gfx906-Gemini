@@ -31,7 +31,7 @@
 #include <cstdlib>
 
 namespace strata::kernels {
-#if defined(STRATA_HIP_GFX906)
+#if defined(STRATA_HIP_GFX906) && !defined(STRATA_KV_FP8)
 namespace {
 
 constexpr int HD = 256;           // head_dim
