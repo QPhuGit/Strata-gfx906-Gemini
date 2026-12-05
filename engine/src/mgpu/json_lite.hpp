@@ -47,15 +47,17 @@ struct Value {
     std::vector<Value> a;
     std::vector<std::pair<std::string, Value>> o;
 
-    const Value* get(const std::string& key) const {
-        if (type != Object) return nullptr;
-        for (const auto& kv : o) if (kv.first == key) return &kv.second;
-        return nullptr;
-    }
+    const Value* get(const std::string& key) const;
     double num_or(const std::string& key, double d) const { const Value* v = get(key); return v && v->type == Number ? v->n : d; }
     bool bool_or(const std::string& key, bool d) const { const Value* v = get(key); return v && v->type == Bool ? v->b : d; }
     std::string str_or(const std::string& key, const std::string& d) const { const Value* v = get(key); return v && v->type == String ? v->s : d; }
 };
+inline const Value* Value::get(const std::string& key) const {
+        if (type != Object) return nullptr;
+        for (const auto& kv : o) if (kv.first == key) return &kv.second;
+        return nullptr;
+    }
+
 
 class Parser {
 public:

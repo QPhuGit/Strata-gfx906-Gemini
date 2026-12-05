@@ -18,7 +18,7 @@ ENV PATH=/buildenv/bin:$PATH
 
 ARG CMAKE_HIP_FLAGS=
 ARG STRATA_PORTABLE=ON
-ARG ENGINE_TOOLS="strata-concurrent strata-dequant strata-device strata-gguf strata-load strata-overlap strata-plan strata-q36ref tune_rocblas"
+ARG ENGINE_TOOLS="strata-concurrent strata-dequant strata-device strata-gguf strata-load strata-overlap strata-plan strata-q36ref strata-topo tune_rocblas"
 
 RUN set -e; \
     LLVM_BIN="$ROCM_PATH/llvm/bin"; \
@@ -30,7 +30,7 @@ RUN set -e; \
     cmake -G Ninja -S engine -B build -DCMAKE_BUILD_TYPE=Release \
       -DCMAKE_PREFIX_PATH="$ROCM_PATH" \
       -DSTRATA_HIP_GFX906=ON -DSTRATA_ENABLE_HIP=OFF \
-      -DCMAKE_HIP_ARCHITECTURES=gfx906 -DSTRATA_HIP_ARCHS=gfx906 \
+      -DGPU_TARGETS=gfx906 -DCMAKE_HIP_ARCHITECTURES=gfx906 -DSTRATA_HIP_ARCHS=gfx906 \
       "-DCMAKE_HIP_FLAGS=${CMAKE_HIP_FLAGS}" \
       -DCMAKE_C_COMPILER="$LLVM_BIN/clang" \
       -DCMAKE_CXX_COMPILER="$LLVM_BIN/clang++" \
@@ -42,6 +42,22 @@ RUN set -e; \
       if grep -q "^build ${t}:" build/build.ninja; then TARGETS="${TARGETS} ${t}"; fi; \
     done; \
     cmake --build build --target ${TARGETS} -j "$(nproc)"
+
+RUN set -e; \
+    LLVM_BIN="$ROCM_PATH/llvm/bin"; \
+    if [ ! -x "$LLVM_BIN/clang++" ] && [ -x "$ROCM_PATH/lib/llvm/bin/clang++" ]; then LLVM_BIN="$ROCM_PATH/lib/llvm/bin"; fi; \
+    cmake -G Ninja -S engine -B build-q4lite -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_PREFIX_PATH="$ROCM_PATH" \
+      -DSTRATA_GEOMETRY=q4_lite \
+      -DSTRATA_HIP_GFX906=ON -DSTRATA_ENABLE_HIP=OFF \
+      -DGPU_TARGETS=gfx906 -DCMAKE_HIP_ARCHITECTURES=gfx906 -DSTRATA_HIP_ARCHS=gfx906 \
+      "-DCMAKE_HIP_FLAGS=${CMAKE_HIP_FLAGS}" \
+      -DCMAKE_C_COMPILER="$LLVM_BIN/clang" \
+      -DCMAKE_CXX_COMPILER="$LLVM_BIN/clang++" \
+      -DCMAKE_HIP_COMPILER="$LLVM_BIN/clang++" \
+      -DCMAKE_HIP_COMPILER_ROCM_ROOT="$ROCM_PATH" \
+      -DSTRATA_BUILD_TESTS=OFF -DSTRATA_PORTABLE="${STRATA_PORTABLE}"; \
+    cmake --build build-q4lite --target strata -j "$(nproc)"
 
 RUN set -e; \
     if [ -f terminal/tools/vision/CMakeLists.txt ]; then \
@@ -57,7 +73,7 @@ RUN set -e; \
         -DCMAKE_CXX_COMPILER="$LLVM_BIN/clang++" \
         -DCMAKE_HIP_COMPILER="$LLVM_BIN/clang++" \
         -DCMAKE_HIP_COMPILER_ROCM_ROOT="$ROCM_PATH" \
-        -DCMAKE_PREFIX_PATH="$ROCM_PATH" -DCMAKE_HIP_ARCHITECTURES=gfx906 \
+        -DCMAKE_PREFIX_PATH="$ROCM_PATH" -DGPU_TARGETS=gfx906 -DCMAKE_HIP_ARCHITECTURES=gfx906 \
         "-DCMAKE_HIP_FLAGS=-DHIPBLAS_V2 ${CMAKE_HIP_FLAGS}" \
         -DSTRATA_VISION_HIP=ON -DSTRATA_VISION_HIP_ARCHS=gfx906 \
         -DSTRATA_PORTABLE="${STRATA_PORTABLE}"; \
@@ -70,6 +86,7 @@ RUN set -e; \
     mkdir -p /out/bin /out/opt/docs /out/opt/tuning-defaults /out/rocm/lib/rocblas/library; \
     cp build/strata /out/bin/strata; \
     cp build/src/inkling2/strata-inkling /out/bin/strata-inkling; \
+    cp build-q4lite/strata /out/bin/strata-q4-lite; \
     for t in ${ENGINE_TOOLS}; do \
       if [ -f "build/$t" ]; then cp "build/$t" /out/bin/; fi; \
     done; \
@@ -87,7 +104,7 @@ RUN set -e; \
     if [ -d tools/docker/gfx906/tuning-defaults ]; then cp -a tools/docker/gfx906/tuning-defaults/. /out/opt/tuning-defaults/; fi; \
     PORT_JSON="false"; \
     if [ "${STRATA_PORTABLE}" = "ON" ]; then PORT_JSON="true"; fi; \
-    printf '{"source":"docker build (Strata-gfx906-Gemini)","backend":"hip","archs":["gfx906"],"inkling2":true,"portable":%s}\n' "${PORT_JSON}" > /out/bin/BUILD.json; \
+    printf '{"source":"docker build (Strata-gfx906-Gemini)","backend":"hip","archs":["gfx906"],"inkling2":true,"q4_lite":true,"portable":%s}\n' "${PORT_JSON}" > /out/bin/BUILD.json; \
     copy_so() { \
       src="$1"; [ -e "$src" ] || return 0; \
       real="$(readlink -f "$src")"; \
@@ -128,7 +145,7 @@ RUN set -e; \
 # ---- Stage 2: ultra-slim Ubuntu 24.04 runtime
 FROM ubuntu:24.04
 ARG STRATA_COMMIT=
-ARG STRATA_VERSION=v2.0.0-strata0.2.23-rocm7.14
+ARG STRATA_VERSION=v2.2.0-strata0.2.27-rocm7.14
 ARG ROCM_IMAGE=docker.io/mixa3607/rocm-gfx906:7.14-complete
 ENV DEBIAN_FRONTEND=noninteractive ROCM_PATH=/opt/rocm
 
@@ -179,7 +196,7 @@ VOLUME ["/models", "/data", "/config", "/cache", "/tuning"]
 EXPOSE 8080
 
 LABEL org.opencontainers.image.title="Strata gfx906 Gemini" \
-      org.opencontainers.image.description="Strata v0.2.23 slim Ubuntu 24.04 + ROCm 7.14 runtime for AMD gfx906 (MI50 16/32 GB, MI60, Radeon VII/Pro VII) - Qwen3.8-Flash-Next & Inkling-2-Mini (100% Bitwise Parity)" \
+      org.opencontainers.image.description="Strata v0.2.27 slim Ubuntu 24.04 + ROCm 7.14 runtime for AMD gfx906 (MI50 16/32 GB, MI60, Radeon VII/Pro VII) - Qwen3.8-Flash-Next, Inkling-2-Mini & Qwen4-35B-A3B (100% Bitwise Parity)" \
       org.opencontainers.image.source="https://github.com/QPhuGit/Strata-gfx906-Gemini" \
       org.opencontainers.image.revision="${STRATA_COMMIT}" \
       org.opencontainers.image.version="${STRATA_VERSION}" \
