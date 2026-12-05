@@ -26,6 +26,30 @@
 // ---- runtime: types and constants ------------------------------------------------------------------------
 #define cudaError_t hipError_t
 #define cudaSuccess hipSuccess
+#ifndef cudaErrorInvalidValue
+#define cudaErrorInvalidValue hipErrorInvalidValue
+#endif
+#ifndef cudaErrorInvalidDevice
+#define cudaErrorInvalidDevice hipErrorInvalidDevice
+#endif
+#ifndef cudaErrorNotSupported
+#define cudaErrorNotSupported hipErrorNotSupported
+#endif
+#ifndef cudaErrorInvalidConfiguration
+#define cudaErrorInvalidConfiguration hipErrorInvalidConfiguration
+#endif
+#ifndef cudaErrorInvalidDevicePointer
+#define cudaErrorInvalidDevicePointer hipErrorInvalidDevicePointer
+#endif
+#ifndef cudaErrorPeerAccessNotEnabled
+#define cudaErrorPeerAccessNotEnabled hipErrorPeerAccessNotEnabled
+#endif
+#ifndef cudaErrorHostMemoryAlreadyRegistered
+#define cudaErrorHostMemoryAlreadyRegistered hipErrorHostMemoryAlreadyRegistered
+#endif
+#ifndef cudaErrorHostMemoryNotRegistered
+#define cudaErrorHostMemoryNotRegistered hipErrorHostMemoryNotRegistered
+#endif
 #define cudaErrorNotReady hipErrorNotReady
 #define cudaErrorMemoryAllocation hipErrorOutOfMemory
 #define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
