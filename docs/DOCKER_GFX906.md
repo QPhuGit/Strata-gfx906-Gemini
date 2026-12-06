@@ -3,7 +3,7 @@
 Official container guide for running and manually building **Strata-gfx906-Gemini (`v0.2.23`)** on **AMD Vega 20 (`gfx906`)** GPUs:
 - **Supported GPUs:** AMD Instinct MI50 16 GB / 32 GB, Instinct MI60 32 GB, Radeon VII, Radeon Pro VII.
 - **Ships BOTH engines at 100% Bitwise Parity (`28/28` CTest PASS):**
-  - `/usr/local/bin/strata` — **Qwen3.8-Flash-Next** (Wave 1 + Wave 2 bitwise-exact ports, `ROCm/rocBLAS#1529` preload fix; `60.4–69.0 tok/s` chat decode & `643.5–695.3 tok/s` 4K/16K prefill on MI50 32 GB).
+  - `/usr/local/bin/strata` — **Qwen3.8-Flash-Next** (Wave 1 + Wave 2 bitwise-exact ports, `ROCm/rocBLAS#1529` preload fix; `60.4–69.0 tok/s (exact) / 71.1 peak (`STRATA_G906_FAST_RO=1`)` chat decode & `643.5–695.3 tok/s (exact) / 669.6–731.9 tok/s (`STRATA_G906_FAST_RO=1`)` 4K/16K prefill on MI50 32 GB).
   - `/usr/local/bin/strata-inkling` — **Inkling-2-Mini** (`SQ-20` / `SQ-15` / lossless `IQ3_S.gguf` + Wave64 `DFlash 2`, `3.0x` tiled `fdot2` FlashAttention, VRAM-aware `ink_auto_chunk`, Part A dynamic `rocBLAS` autotuner; `51.4–67.4 tok/s` decode & `567–633 ppts` @ 4K on MI50 32 GB).
   - `/usr/local/bin/tune_rocblas`, `/usr/local/bin/strata-vision`, `/usr/local/bin/strata-vision-hip`, and all `strata-*` engine tools.
 
@@ -12,7 +12,7 @@ Official container guide for running and manually building **Strata-gfx906-Gemin
 ## 1. Quick Start — Pull from Docker Hub (`qphu/strata-gfx906-gemini`)
 
 ### Host Prerequisites
-- Linux kernel with working `amdgpu`, `/dev/kfd`, and `/dev/dri` (no host ROCm userspace required — ROCm 7.14 runtime (`librocblas 5.5` + `HIP 7.14`) on slim Ubuntu 24.04 (~463 MB compressed) is bundled inside the image).
+- Linux kernel with working `amdgpu`, `/dev/kfd`, and `/dev/dri` (no host ROCm userspace required — ROCm 7.14 runtime (`librocblas 5.5` + `HIP 7.14`) on slim Ubuntu 24.04 (~481 MB compressed) is bundled inside the image).
 - Docker Engine (`24.0+`) with your user in the `docker` group.
 
 ### 1.1 Pull & Verify GPU Inside Container
@@ -141,7 +141,7 @@ DOCKER_BUILDKIT=1 docker build \
 | `STRATA_PORTABLE` | `ON` | `ON`: portable AVX2+FMA+F16C (`GGML_NATIVE=OFF`) for Docker Hub; `OFF`: `-march=native` |
 | `CMAKE_HIP_FLAGS` | *(empty)* | Extra compiler flags passed to HIP compilation |
 | `STRATA_COMMIT` | *(empty)* | Git revision stamped into OCI image labels |
-| `STRATA_VERSION` | `v2.0.0-strata0.2.23-rocm7.14` | Version tag stamped into OCI image labels |
+| `STRATA_VERSION` | `v2.2.0-strata0.2.27-rocm7.14` | Version tag stamped into OCI image labels |
 
 ---
 
@@ -149,7 +149,7 @@ DOCKER_BUILDKIT=1 docker build \
 
 ### 3.1 Image Tagging Policy (Semantic Versioning — `MAJOR.MINOR.PATCH`)
 
-All tags for a release point to the same OCI digest (~2.31 GB unpacked / ~463 MB compressed (2.0.0 ROCm 7.14 + Ubuntu 24.04 slim) on Docker Hub):
+All tags for a release point to the same OCI digest (~2.39 GB unpacked / ~481 MB compressed (2.2.0 ROCm 7.14 + Ubuntu 24.04 slim, 4 engines) on Docker Hub):
 
 | Tag Pattern | Type | Policy & When to Bump | Example (`v0.2.23`) |
 | --- | --- | --- | --- |
@@ -165,10 +165,10 @@ All tags for a release point to the same OCI digest (~2.31 GB unpacked / ~463 MB
 Build, run all 4 MI50 GPU smoke tests (`strata-device`, `strata`, `tune_rocblas`, `strata-inkling --selfcheck`), tag all 6 SemVer aliases, and push to Docker Hub:
 ```bash
 # Dry-run locally (build + GPU smoke-test + local tags, no push):
-tools/docker/gfx906/release.sh 2.0.0 --upstream 0.2.23 --rocm 7.14 --no-push
+tools/docker/gfx906/release.sh 2.2.0 --upstream 0.2.27 --rocm 7.14 --no-push
 
-# Official release to Docker Hub (2.0.0, 2.0, 2, 2.0.0-strata0.2.23-rocm7.14, v0.2.23-rocm7.14, latest):
-tools/docker/gfx906/release.sh 2.0.0 --upstream 0.2.23 --rocm 7.14
+# Official release to Docker Hub (2.2.0, 2.2, 2, 2.2.0-strata0.2.27-rocm7.14, v0.2.27-rocm7.14, latest):
+tools/docker/gfx906/release.sh 2.2.0 --upstream 0.2.27 --rocm 7.14
 ```
 
 ### 3.3 Manual Tag & Push to Docker Hub
@@ -192,3 +192,31 @@ done
 ## 4. Packaging Notes & Credits
 - **Never `strip` HIP binaries:** Both `strata` and `strata-inkling` embed GPU kernels inside `.hip_fatbin` ELF sections; running standard `strip` can corrupt GPU code objects. Our Dockerfile preserves `.hip_fatbin` intact and runs `ldd` checks during build.
 - **Container Layout Credits:** Multi-stage `/opt/strata` & `/tuning` conventions adapted from Harrison Boyd's `tools/docker/gfx906` layout (`hboyd2003`), extended to ship **both** `strata` (Qwen) and `strata-inkling` (Inkling-2-Mini), official ROCm 6.1.2 default base, portable AVX2 `ggml-cpu` build flags, `numactl`, and `STRATA_AUTO_TUNE_ROCBLAS`.
+
+## Included Engines (`v2.2.0` · Strata `v0.2.27` · `481 MB` Compressed)
+
+All 4 engines and diagnostic tools are bundled in `/usr/local/bin/` on slim Ubuntu 24.04 + ROCm 7.14 (`librocblas 5.5` + `HIP 7.14`):
+
+| Binary | Target Model / Format | Key MI50 32 GB (`gfx906`) Features & Speed |
+| --- | --- | --- |
+| `strata` | `Qwen3.8-Flash-Next` (`IQ3_S` / `Q4_K` / `UD-Q4_K_XL`) | **100% Bitwise-Exact default:** `60.4` med (`69.0` peak) chat, `643.5` 4K, `695.3` 16K (`0.91 ms` Q6_K LM Head). Set **`STRATA_G906_FAST_RO=1`** for `71.1` peak chat (`0.50 s` TTFT), `669.6` 4K, `731.9` 16K. |
+| `strata-inkling` | `Inkling-2-Mini v2` (`.strata` + `DFlash 2`) | Tiled `fdot2` FlashAttn + bundled `gfx906-inkling-hss-5.5.0.txt` (`rows=24, tuned=4`, up to `1.327x`). |
+| `strata-q4-lite` | `Qwen4-35B-A3B` (`.strata` + `PLE` + `MTP` + `Loop`) | Wave64-safe + hardware `v_dot4_i32_i8` (`588` ops, `0` spill): **`56.4 tok/s`** plain (`STRATA_Q4_GRAPH=1`), **`61.5 tok/s`** MTP (`--spec 1`, `1/1 IDENTICAL`), **`34.9 tok/s`** Loop. |
+| `strata-q4-gguf` | `Qwen4-35B-A3B` (GGUF / split pack) | Compiled with `-DSTRATA_GEOMETRY=q4_lite` (`STRATA_WITH_LOOP=1`, `STRATA_KV_FP8=1`). |
+| `strata-topo`, `strata-device`, `tune_rocblas`, `strata-vision(-hip)` | Diagnostics, rocBLAS tuning & Vision | Full GPU/PCIe/HBM2 topology probe (`758 GB/s`), 60-CU Tensile autotuner, CPU & HIP Vision encoders. |
+
+### Quick Run: `Qwen4-35B-A3B-Balanced.strata` (MI50 32 GB, MTP `--spec 1`)
+
+```bash
+docker run --rm --device=/dev/kfd --device=/dev/dri \
+  --group-add "$(stat -c '\%g' /dev/kfd)" --group-add "$(stat -c '%g' /dev/dri/renderD128)" \
+  --cap-add=SYS_NICE --ipc=host --security-opt seccomp=unconfined --ulimit memlock=-1 \
+  -v /mnt/nvme/models/q4-35b:/models:ro \
+  -e STRATA_HIP_VMM=0 -e STRATA_Q4_GRAPH=1 \
+  --entrypoint /usr/local/bin/strata-q4-lite \
+  qphu/strata-gfx906-gemini:2.2.0 \
+  --model /models/Qwen4-35B-A3B-Balanced.strata \
+  --ple-gguf /models/Qwen4-35B-A3B-PLE-Q8_0.gguf \
+  --mtp /models/Qwen4-35B-A3B-MTP.strata --spec 1 \
+  --info
+```
