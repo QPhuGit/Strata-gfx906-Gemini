@@ -160,9 +160,9 @@ if [[ "${SKIP_TESTS}" -eq 0 ]]; then
     "${CANDIDATE_TAG}"
 
   echo "--- Test 2/4: strata --help (binary & shared library check) ---"
-  docker run --rm \
-    --entrypoint /usr/local/bin/strata \
-    "${CANDIDATE_TAG}" --help | head -n 5
+  docker run "${GPU_ARGS[@]}" --entrypoint sh "${CANDIDATE_TAG}" -c \
+    'out=$(/usr/local/bin/strata --help 2>&1 || true); echo "$out" | head -n 5; echo "$out" | grep -q "strata generate"'
+
 
   echo "--- Test 3/4: tune_rocblas (Tensile gfx906 + fallback.dat check) ---"
   docker run "${GPU_FLAGS[@]}" \
@@ -183,7 +183,11 @@ if [[ "${SKIP_TESTS}" -eq 0 ]]; then
     echo "[WARN] Model file not found at ${MODEL_DIR}/${MODEL_REL}; skipping strata-inkling --selfcheck."
   fi
 
-  echo "[OK] All GPU smoke tests passed."
+    echo "  -> Test 5: strata-q4-lite (.strata), strata-q4-gguf & strata-topo"
+  docker run "${GPU_ARGS[@]}" --entrypoint sh "${CANDIDATE_TAG}" -c \
+    'test -x /usr/local/bin/strata-q4-lite && test -x /usr/local/bin/strata-q4-gguf && /usr/local/bin/strata-q4-lite --version && /usr/local/bin/strata-topo | head -n 4'
+  echo ""
+echo "[OK] All GPU smoke tests passed."
 else
   echo ""
   echo ">>> [2/4] Skipping GPU smoke tests (--skip-tests)."

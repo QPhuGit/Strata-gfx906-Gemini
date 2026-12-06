@@ -189,6 +189,14 @@ With `strata::core::ink_auto_chunk` (automatic `chunk=2048`, `SWA KV ring=3072` 
   - **4K Prompt:** **`669.60 tok/s`** (`6.05 s`, **+4.1%** vs `v2.0.0`, beating `C_hboyd_matched` without MMQ).
   - **16K Prompt:** **`731.90 tok/s`** (`22.00 s`, **+5.3%** vs `v2.0.0`, within **-0.5%** of `D_hboyd_max_ro`'s `735.70` without MMQ/repack).
 
+#### Release `v2.2.0` Verified on MI50 32 GB (Rebased onto Upstream Strata `v0.2.27`, 4 Engines in Slim ROCm 7.14 Image)
+- **Full Bare-Metal & Docker Parity (`Ubuntu 24.04 + ROCm 7.14 + Clang 23 + libstdc++ 13`):**
+  - **`strata` (`Qwen3.8-Flash-Next`):** `5/5` strict 100% Bitwise Parity CTests PASS (`16.81 s`), `0` VGPR spills, Wave 1/2A + Wave 3 (`STRATA_G906_FAST_RO=1`).
+  - **`strata-inkling` (`Inkling-2-Mini v2`):** `librocblas.so.5` (`5.5.0.cd957402309`, `rows=24, tuned=4`), `DFlash 2`, `auto chunk=2048`, `[selfcheck] PASS`.
+  - **`strata-q4-lite` (`Qwen4-35B-A3B-Balanced.strata` standalone `engine/src/q4lite/`):** Unlocked hardware `v_dot4_i32_i8` (`240` ops in `q4_moe.cu.o`, `348` ops in `ling32_kernels.cu.o`, `0` spills), Wave64 half-wave shift in `hip_compat/intrinsics.hpp::ballot_sync`, automatic non-WMMA fallback (`opt.moe_tc = 0` on `gfx906`). Fits all `10,240/10,240` experts (`18.20 GiB`) in MI50 32 GB VRAM: **`56.42 tok/s`** plain (`STRATA_Q4_GRAPH=1`), **`61.48 tok/s`** MTP (`--spec 1`, `x1.13`, `1/1 IDENTICAL`), **`60.49 tok/s`** MTP (`--spec 2` + `STRATA_Q4_GRAPH=1`), **`34.89 tok/s`** Loop adapter (`--loop-adapter`).
+  - **`strata-q4-gguf` (`-DSTRATA_GEOMETRY=q4_lite`):** Supports Qwen4 GGUF/pack shards with `STRATA_WITH_LOOP=1` and `STRATA_KV_FP8=1` (guarded flash_next-specific `G=12`/`LR=320` kernels via `!defined(STRATA_KV_FP8)`).
+  - **`strata-topo` (`mgpu`):** Fixed Clang 23 / libstdc++ 13 incomplete recursive `std::pair<std::string, Value>` in `json_lite.hpp` (`KeyValue`) and added `cudaDevAttrIntegrated`/`KernelExecTimeout` aliases (`758 GB/s` HBM2 measured).
+
 ## Environment Variables Reference (`STRATA_*` on AMD `gfx906`)
 
 All rounding-divergent (Wave 3) kernels are **OFF by default** so `v2.1.0` preserves **100% Bitwise Parity** out of the box. Individual sub-flags always override the master switch `STRATA_G906_FAST_RO`.

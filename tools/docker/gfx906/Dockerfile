@@ -60,6 +60,19 @@ RUN set -e; \
     cmake --build build-q4lite --target strata -j "$(nproc)"
 
 RUN set -e; \
+    LLVM_BIN="$ROCM_PATH/llvm/bin"; \
+    if [ ! -x "$LLVM_BIN/clang++" ] && [ -x "$ROCM_PATH/lib/llvm/bin/clang++" ]; then LLVM_BIN="$ROCM_PATH/lib/llvm/bin"; fi; \
+    cmake -G Ninja -S engine/src/q4lite -B build-q4-strata -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_PREFIX_PATH="$ROCM_PATH" \
+      -DQ4LITE_HIP=ON -DQ4LITE_HIP_ARCH=gfx906 \
+      -DGPU_TARGETS=gfx906 -DCMAKE_HIP_ARCHITECTURES=gfx906 \
+      -DCMAKE_C_COMPILER="$LLVM_BIN/clang" \
+      -DCMAKE_CXX_COMPILER="$LLVM_BIN/clang++" \
+      -DCMAKE_HIP_COMPILER="$LLVM_BIN/clang++" \
+      -DCMAKE_HIP_COMPILER_ROCM_ROOT="$ROCM_PATH"; \
+    cmake --build build-q4-strata --target strata-q4-lite -j "$(nproc)"
+
+RUN set -e; \
     if [ -f terminal/tools/vision/CMakeLists.txt ]; then \
       LLVM_BIN="$ROCM_PATH/llvm/bin"; \
       if [ ! -x "$LLVM_BIN/clang++" ] && [ -x "$ROCM_PATH/lib/llvm/bin/clang++" ]; then LLVM_BIN="$ROCM_PATH/lib/llvm/bin"; fi; \
@@ -86,7 +99,8 @@ RUN set -e; \
     mkdir -p /out/bin /out/opt/docs /out/opt/tuning-defaults /out/rocm/lib/rocblas/library; \
     cp build/strata /out/bin/strata; \
     cp build/src/inkling2/strata-inkling /out/bin/strata-inkling; \
-    cp build-q4lite/strata /out/bin/strata-q4-lite; \
+    cp build-q4lite/strata /out/bin/strata-q4-gguf; \
+    cp build-q4-strata/strata-q4-lite /out/bin/strata-q4-lite; \
     for t in ${ENGINE_TOOLS}; do \
       if [ -f "build/$t" ]; then cp "build/$t" /out/bin/; fi; \
     done; \
@@ -104,7 +118,7 @@ RUN set -e; \
     if [ -d tools/docker/gfx906/tuning-defaults ]; then cp -a tools/docker/gfx906/tuning-defaults/. /out/opt/tuning-defaults/; fi; \
     PORT_JSON="false"; \
     if [ "${STRATA_PORTABLE}" = "ON" ]; then PORT_JSON="true"; fi; \
-    printf '{"source":"docker build (Strata-gfx906-Gemini)","backend":"hip","archs":["gfx906"],"inkling2":true,"q4_lite":true,"portable":%s}\n' "${PORT_JSON}" > /out/bin/BUILD.json; \
+    printf '{"source":"docker build (Strata-gfx906-Gemini)","backend":"hip","archs":["gfx906"],"inkling2":true,"q4_lite_strata":true,"q4_lite_gguf":true,"portable":%s}\n' "${PORT_JSON}" > /out/bin/BUILD.json; \
     copy_so() { \
       src="$1"; [ -e "$src" ] || return 0; \
       real="$(readlink -f "$src")"; \

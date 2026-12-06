@@ -1,0 +1,40 @@
+From 42db2e24bb039f89739bc872b4dce496c41148fe Mon Sep 17 00:00:00 2001
+From: Quoc Phu <n.quocphu@gmail.com>
+Date: Sat, 5 Dec 2026 21:18:26 +0700
+Subject: [PATCH 3/6] gfx906(v0.2.27): guard flash_next-specific G=12/LR=320
+ kernels (\!defined(STRATA_KV_FP8)) to support strata-q4-lite geometry build
+
+---
+ engine/src/kernels/cuda/fused_gr.cu               | 2 +-
+ engine/src/kernels/cuda/qsa_prompt_attn_gfx906.cu | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/kernels/cuda/fused_gr.cu b/engine/src/kernels/cuda/fused_gr.cu
+index e8b0fed46..ccfc3628b 100644
+--- a/engine/src/kernels/cuda/fused_gr.cu
++++ b/engine/src/kernels/cuda/fused_gr.cu
+@@ -1532,7 +1532,7 @@ int down_chunk(bool staged, int* tile_out) {
+ #if STRATA_GR_FAST_BUILD
+ __global__ void __launch_bounds__(THREADS) gr_norm_fast_kernel(GrMulti m);   // below, with the AMD fast path
+ __global__ void __launch_bounds__(THREADS) gr_up_fast_kernel(GrMulti m);
+-#if defined(STRATA_HIP_GFX906)
++#if defined(STRATA_HIP_GFX906) && !defined(STRATA_KV_FP8)
+ template <int MT>
+ __global__ void __launch_bounds__(THREADS) __attribute__((amdgpu_waves_per_eu(3))) gr_up_occ_kernel(GrMulti m);
+ template <int MT>
+diff --git a/engine/src/kernels/cuda/qsa_prompt_attn_gfx906.cu b/engine/src/kernels/cuda/qsa_prompt_attn_gfx906.cu
+index 2cf59edab..f6c1cb19b 100644
+--- a/engine/src/kernels/cuda/qsa_prompt_attn_gfx906.cu
++++ b/engine/src/kernels/cuda/qsa_prompt_attn_gfx906.cu
+@@ -31,7 +31,7 @@
+ #include <cstdlib>
+ 
+ namespace strata::kernels {
+-#if defined(STRATA_HIP_GFX906)
++#if defined(STRATA_HIP_GFX906) && !defined(STRATA_KV_FP8)
+ namespace {
+ 
+ constexpr int HD = 256;           // head_dim
+-- 
+2.43.0
+
