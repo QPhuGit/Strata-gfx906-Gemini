@@ -3,7 +3,7 @@
 Official container guide for running and manually building **Strata-gfx906-Gemini (`v0.2.23`)** on **AMD Vega 20 (`gfx906`)** GPUs:
 - **Supported GPUs:** AMD Instinct MI50 16 GB / 32 GB, Instinct MI60 32 GB, Radeon VII, Radeon Pro VII.
 - **Ships BOTH engines at 100% Bitwise Parity (`28/28` CTest PASS):**
-  - `/usr/local/bin/strata` — **Qwen3.8-Flash-Next** (Wave 1 + Wave 2 bitwise-exact ports, `ROCm/rocBLAS#1529` preload fix; `60.4–69.0 tok/s (exact) / 71.1 peak (`STRATA_G906_FAST_RO=1`)` chat decode & `643.5–695.3 tok/s (exact) / 669.6–731.9 tok/s (`STRATA_G906_FAST_RO=1`)` 4K/16K prefill on MI50 32 GB).
+  - `/usr/local/bin/strata` — **Qwen3.8-Flash-Next** (Wave 1 + Wave 2 bitwise-exact ports, `ROCm/rocBLAS#1529` preload fix; `60.4–69.0 tok/s (exact) / 71.1 peak (`STRATA_G906_FAST_RO=1`) (exact) / 71.1 peak (`STRATA_G906_FAST_RO=1`) (exact) / 71.1 peak (`STRATA_G906_FAST_RO=1`)` chat decode & `643.5–695.3 tok/s (exact) / 669.6–731.9 tok/s (`STRATA_G906_FAST_RO=1`) (exact) / 669.6–731.9 tok/s (`STRATA_G906_FAST_RO=1`) (exact) / 669.6–731.9 tok/s (`STRATA_G906_FAST_RO=1`)` 4K/16K prefill on MI50 32 GB).
   - `/usr/local/bin/strata-inkling` — **Inkling-2-Mini** (`SQ-20` / `SQ-15` / lossless `IQ3_S.gguf` + Wave64 `DFlash 2`, `3.0x` tiled `fdot2` FlashAttention, VRAM-aware `ink_auto_chunk`, Part A dynamic `rocBLAS` autotuner; `51.4–67.4 tok/s` decode & `567–633 ppts` @ 4K on MI50 32 GB).
   - `/usr/local/bin/tune_rocblas`, `/usr/local/bin/strata-vision`, `/usr/local/bin/strata-vision-hip`, and all `strata-*` engine tools.
 
