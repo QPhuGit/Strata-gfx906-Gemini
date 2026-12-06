@@ -1279,7 +1279,7 @@ private:
             {
                 std::lock_guard<std::mutex> tl(rb_table_mu_);
                 rows = rb_table_.size();
-                for (const auto& kv : rb_table_) if (kv.second->sol.load(std::memory_order_relaxed) > 0) ++tuned;
+                for (const auto& kv : rb_table_) if (kv.second->sol.load(std::memory_order_relaxed) != 0) ++tuned;
             }
             rb_tuner_active_ = (rows > 0) || (rb_autotune_ > 0 && rb_beta_ok_);
             if (rb_verbose_ >= 1 || rb_autotune_ > 0 || rb_tuner_active_) {

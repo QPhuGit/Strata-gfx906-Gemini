@@ -169,6 +169,8 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
             } else {
                 ling32::gpu::g_w2_pack = 0;
             }
+        } else {
+            opt.moe_tc = 0;
         }
     }
 #endif

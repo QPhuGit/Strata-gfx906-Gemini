@@ -2491,7 +2491,7 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
 
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
-#if defined(STRATA_HIP_GFX906)
+#if defined(STRATA_HIP_GFX906) && !defined(STRATA_KV_FP8)
     if (qsa_prompt_attn_gfx906_batch(q, pools, ids, steps, cap, s, attn, n_q, stream)) return true;
 #endif
     if (n_q <= 0) return true;
