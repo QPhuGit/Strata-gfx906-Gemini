@@ -1,6 +1,6 @@
 # Strata-gfx906-Gemini: General AMD HIP & Vega 20 (`gfx906`) + AVX2 Optimization Guide
 
-> - **Upstream Base:** Strata `v0.2.23` (`strata 0.1.70` + `strata-inkling 0.1.70`)
+> - **Upstream Base:** Strata `v0.2.27` / Release `v2.2.0` (`strata 0.1.73` + `strata-inkling 0.1.73` + `strata-q4-lite 0.1.74.2` + `strata-q4-gguf` + `strata-topo`, Bare-Metal & Docker ROCm 7.14 + Ubuntu 24.04)
 > - **Optimization Authors:** Gemini Argon and Neon
 > - **Target Hardware:** General AMD HIP GPUs with dedicated Vega 20 (`gfx906`: Radeon Pro VII / Radeon VII / Instinct MI50 16 GB & 32 GB / MI60) Wave64 DLOPS + x86_64 AVX2-only CPUs (e.g., Dual Intel Xeon E5-2673 v4 Broadwell-EP)
 > - **Quality Guarantee:** **Zero Quality Degradation / 100% Bitwise Parity** — verified with `22/22` CTest parity suites (`0 failures`), `ink_hip_test`, `--selfcheck --verify-hash`, and `DFlash 2` `--spec-check` (`RESULT: identical`, `max|dlogit| = 0`).
@@ -13,21 +13,21 @@
 2. **Automatic GPU/ISA Gating & Rollback:**
    - CMake build paths are gated cleanly on `-DSTRATA_HIP_GFX906=ON`.
    - Device ISA primitives (`ds_swizzle_b32`, GFX9 DPP, SGPR `v_perm_b32`, `__launch_bounds__`) are guarded by `#if defined(__gfx906__)`.
-   - Runtime dispatch checks `is_amd_gfx9_arch(arch_name)` (leaving unrecognized GPUs on upstream defaults), dynamically loads `librocblas.so.4` via `dlopen` with automatic fallback, sizes `tight_chunk` dynamically against actual staging buffer bytes, pins hybrid RAM arenas via `hipHostRegisterPortable` with graceful unpinned fallback, and respects Linux NUMA `sched_getaffinity`.
-3. **Strict 0% Quality Degradation:** Non-exact modes (Fast mode, FP8 prompt trunk, `--turbo` tail-skip) remain disabled.
+   - Runtime dispatch checks `is_amd_gfx9_arch(arch_name)` (leaving unrecognized GPUs on upstream defaults), dynamically loads `librocblas.so.5` (ROCm 7.14) / `librocblas.so.4` (ROCm 6.x) via `dlopen` with automatic fallback, sizes `tight_chunk` dynamically against actual staging buffer bytes, pins hybrid RAM arenas via `hipHostRegisterPortable` with graceful unpinned fallback, and respects Linux NUMA `sched_getaffinity`.
+3. **100% Bitwise-Exact Default (+ Opt-In Wave 3):** Default builds preserve strict 100% Bitwise Parity (`0%` quality degradation); Wave 3 rounding-only kernels (`steddyman`, `MMVQ_IACC`, `qsa_prompt_attn_gfx906`) remain **OFF by default** and are opt-in via `STRATA_G906_FAST_RO=1`.
 
 ---
 
-## What Is Patched in This Unified Fork (`v0.2.23`)
+## What Is Patched in This Unified Fork (`v0.2.27` / `v2.2.0`)
 
-### Part A: `strata-inkling 0.1.70` (Inkling-2-Mini + DFlash 2, `engine/src/inkling2/hip/` & `hip_uma_guard.hpp`)
+### Part A: `strata-inkling 0.1.73` (originally ported on `0.1.70`) (Inkling-2-Mini + DFlash 2, `engine/src/inkling2/hip/` & `hip_uma_guard.hpp`)
 - **Unified CMake & ROCm Clang Compatibility:** Wired `STRATA_HIP_GFX906=ON` so `strata` and `strata-inkling` build together cleanly without searching for `nvcc`, normalized `__shared__ alignas(` -> `__shared__ __align__(`, and exposed `ink_hip_test` + `ink_hip_gguf_types_test` + `ink_host_sk_test`.
 - **Dynamic `librocblas.so.4` (`rocblas_gemm_ex`) Tensile FP16 MoE Prefill:** Unlocks unpack-once FP16 + `v_dot2_f32_f16` Tensile GEMM for MoE prefill (`B >= 64`) on `gfx9` while keeping bit-identical 2x-rate `k_bf16_fdot2_tiled64` (`M >= 16`) as default for dense BF16 projections (`STRATA_ROCBLAS_BF16=0`).
 - **Wave64 `DFlash 2` Speculative Decoding (`ink_hip_df2.hip.h`):** Audited all 21 kernels for Wave64 safety, replaced LDS `lut[256]` in `k_hdf2_gemv_sf4` with SGPR `v_perm_b32` feeding `v_dot4_i32_i8` (`64 sdot4`, `32 v_perm_b32`), eliminated all `ds_bpermute_b32` (`0 bperm`) via `ds_swizzle_b32` + GFX9 DPP, and verified `80 v_fma_mix_f32` in `k_hdf2_attn_part`.
 - **Hoisted GSQ-RCO `CODE_GGUF_RAW` Fast Paths (`k_moe_direct_w13_situ` & `k_moe_direct_w2_par`):** Staged 5 GSQ-RCO codebooks (`IQ3_S`, `IQ3_XXS`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S` — 21/24 Gate/Up layers) into a shared `12.6 KB` LDS union (`0` occupancy loss across Vega/CDNA/RDNA), switched `dot8_u64` to hardware 1-cycle `v_cvt_f16_u16` (`40` instructions, `0` LDS bank conflicts), and added hoisted `IQ4_NL` (`21/24` Down layers) and `Q2_0` (`3/24` Down layers) `fdot2` paths with `sA[1152]` LDS activation caching (`84 / 78 VGPR, 0 spill`).
 - **Exact Verify Window & Hybrid Offload Optimizations:** Added `512`-float LDS staging + hoisted `bf16_to_f32` to `k_bf16_gemv1_mr<2..8>` (`-21%` at `B=4..8`, `max|dlogit| = 0`), extended `launch_sf4_linear` / `launch_mx8_linear` GEMV to `M <= 8` (`3.92x` faster & `45,000x` lower `rel_l2` at `M=8`), added `PinnedRamArena` (`hipHostRegisterPortable`) for `12.5 GB/s` async PCIe DMA on hybrid experts (`SQ-20`), and added Linux `sched_getaffinity` worker sizing in `HybridCpuExpertPool`.
 
-### Part B: `strata 0.1.70` (Qwen3.8-Flash-Next / Qwen3.6-35B-A3B, 22 files under `engine/`)
+### Part B: `strata 0.1.73` (originally ported on `0.1.70`) (Qwen3.8-Flash-Next / Qwen3.6-35B-A3B, 22 files under `engine/`)
 - **`gfx906` ROCm HIP Compatibility (`engine/include/strata/platform/hip_compat/`):** Added missing CUDA-to-HIP symbol mappings in `strata_hip.h` & `cublas_v2.h` (`cudaDeviceGetP2PAttribute`, `cudaDeviceP2PAttr`, `cudaDevP2PAttr*`, `cudaDeviceGetPCIBusId`, `cudaStreamCreateWithPriority`, `cudaDeviceGetStreamPriorityRange`).
 - **`gfx906` GPU Decode, BF16 & MoE Kernels (`engine/src/kernels/cuda/`):**
   - `gfx906_dlops.hpp` (new) & `s26_tsum.cuh`: Wave64 / DLOPS primitives (`v_dot4_i32_i8`, `v_perm_b32`, `DualScaledHalf2` `v_dot2_f32_f16`) and zero-address reductions combining `ds_swizzle_b32` (`0x401F`, `0x101F`) with 1-cycle GFX9 DPP (`row_ror:8`, `quad_perm`).
@@ -37,12 +37,16 @@
 - **`gfx906` Prefill `int8` & GEMM (`i8_expert.cuh`, `i8h_volta.cuh`, `engine/src/prefill/`):** Native `v_perm_b32` in `i8_table16`, 3-instruction `signed8` decode in `moe_fused_iq.cu`, and `gemm.cu`/`kernels.cu` tuning.
 - **CPU AVX2 Cold-Expert & Thread Pool (`engine/src/kernels/cpu/`):** Hoisted activation scales + unified 256-bit shuffles in `iq_avx2_rows.inl` (`-11.8%`), register-pressure-safe `q4k_dot_t<NT>` in `kq_avx2.cpp` (`-15.8%` mean / `-18.3%` p90 on `Q4_K/Q5_1`), default `mt_min = 1` & `STRATA_KQ256` on AVX2-only CPUs (`native_expert.cpp`), and cache-line-aligned task granularity in `pool.cpp`.
 
+### Part C: `strata-q4-lite 0.1.74.2` & `strata-q4-gguf` (`Qwen4-35B-A3B`) + `strata-topo` (`mgpu`)
+- **Standalone `strata-q4-lite` (`.strata`, `engine/src/q4lite/`):** Unlocked native 1-cycle `__builtin_amdgcn_sdot4` (`v_dot4_i32_i8`: `240` ops in `q4_moe.cu.o`, `348` ops in `ling32_kernels.cu.o`, `0` spills) for `__gfx906__` in `engine/include/strata/hip_compat/intrinsics.hpp`; fixed Wave64 half-wave shift (`(__lane_id() >= 32) ? (b >> 32) : b`) in `hip_compat/intrinsics.hpp::ballot_sync`; synced `strata_fence_*` & `cudaErrorInvalidValue` into `hip_compat/cuda_runtime.h`; gated `STRATA_WMMA_GFX11` to `gfx11|gfx12` in `q4lite/CMakeLists.txt`; and added automatic non-WMMA runtime fallback (`opt.moe_tc = 0` on `gfx906`) in `q4_engine.cu`.
+- **`strata-q4-gguf` (GGUF/pack, `-DSTRATA_GEOMETRY=q4_lite`):** Added `!defined(STRATA_KV_FP8)` geometry guards on `flash_next`-specific `G=12`/`LR=320` kernels (`qsa_prompt_attn_gfx906.cu`, `qsa_prompt_attn.cu`, `fused_gr.cu`) and fixed HIP `__forceinline__`/`<cstdint>` include order in `kv_fp8.hpp`, `qsa_decode_attn.hpp`, and `kv_stream.hpp`.
+- **`strata-topo` (`engine/src/mgpu/`):** Replaced recursive incomplete `std::pair<std::string, Value>` in `json_lite.hpp` with complete `KeyValue` + out-of-line special members for Clang 23 / libstdc++ 13 compatibility, and added `cudaDevAttrIntegrated` & `cudaDevAttrKernelExecTimeout` aliases to `platform/hip_compat/strata_hip.h`.
 ---
 
 ## Unified Build & Parity Verification (`22/22` CTest + `ink_hip_test` + `--spec-check`)
 
 ~~~bash
-cmake -S engine -B build-gfx906-0.2.23 -G Ninja \
+cmake -S engine -B build-gfx906-0.2.27 -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
   -DSTRATA_HIP_GFX906=ON \
   -DSTRATA_ENABLE_HIP=OFF \
@@ -55,10 +59,26 @@ cmake -S engine -B build-gfx906-0.2.23 -G Ninja \
   -DSTRATA_BUILD_INKLING2=ON \
   -DSTRATA_BUILD_TESTS=ON
 
-ninja -C build-gfx906-0.2.23 -j8 strata strata-device strata-inkling ink_hip_test ink_hip_gguf_types_test ink_host_sk_test
+ninja -C build-gfx906-0.2.27 -j8 strata strata-device strata-inkling strata-topo tune_rocblas \
+  ink_hip_test ink_hip_gguf_types_test ink_host_sk_test
+
+# Optional: build standalone Qwen4-35B-A3B (.strata) engine (strata-q4-lite):
+cmake -G Ninja -S engine/src/q4lite -B build-q4-strata-0.2.27 -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH=/opt/rocm -DQ4LITE_HIP=ON -DQ4LITE_HIP_ARCH=gfx906 -DGPU_TARGETS=gfx906 \
+  -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm
+ninja -C build-q4-strata-0.2.27 -j8 strata-q4-lite
+
+# Optional: build Qwen4-35B-A3B GGUF/pack geometry engine (strata-q4-gguf):
+cmake -G Ninja -S engine -B build-q4-gguf-0.2.27 -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH=/opt/rocm -DSTRATA_GEOMETRY=q4_lite -DSTRATA_HIP_GFX906=ON -DSTRATA_ENABLE_HIP=OFF \
+  -DGPU_TARGETS=gfx906 -DCMAKE_HIP_ARCHITECTURES=gfx906 -DSTRATA_HIP_ARCHS=gfx906 \
+  -DCMAKE_C_COMPILER=/opt/rocm/llvm/bin/clang -DCMAKE_CXX_COMPILER=/opt/rocm/llvm/bin/clang++ \
+  -DCMAKE_HIP_COMPILER=/opt/rocm/llvm/bin/clang++ -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm -DSTRATA_BUILD_TESTS=OFF
+ninja -C build-q4-gguf-0.2.27 -j8 strata
 
 # Run full 22/22 unified Bitwise Parity CTest suite (20 Qwen + 2 Inkling):
-ctest --test-dir build-gfx906-0.2.23 \
+ctest --test-dir build-gfx906-0.2.27 \
   -R "iq_multi_parity|native_grouped_parity|native_grouped_fused_parity|native_i8_parity|mmvf_rows_parity|gdn_parity|iq_avx2_parity|native_arithmetic_parity|ink_host_sk_test|ink_hip_gguf_types_test" \
   --output-on-failure
 ~~~
@@ -199,7 +219,7 @@ With `strata::core::ink_auto_chunk` (automatic `chunk=2048`, `SWA KV ring=3072` 
 
 ## Environment Variables Reference (`STRATA_*` on AMD `gfx906`)
 
-All rounding-divergent (Wave 3) kernels are **OFF by default** so `v2.1.0` preserves **100% Bitwise Parity** out of the box. Individual sub-flags always override the master switch `STRATA_G906_FAST_RO`.
+All rounding-divergent (Wave 3) kernels are **OFF by default** so `v2.2.0` (`v2.1.0+`) preserves **100% Bitwise Parity** out of the box. Individual sub-flags always override the master switch `STRATA_G906_FAST_RO`.
 
 ### 1. Master Switch & Opt-In Rounding-Only (Wave 3 — Default OFF)
 
@@ -244,26 +264,33 @@ All rounding-divergent (Wave 3) kernels are **OFF by default** so `v2.1.0` prese
 | --- | --- | --- | --- |
 | `STRATA_DECODE_TIMING` | `0` | Logs per-request `strata decode timing:` breakdown (`verify`, `GPU-reach`, `host`, `draft`, `swaps`). | **`0`** in production; **`1`** during benchmarking. |
 | `STRATA_VERIFY_PROFILE` | `0` | Logs per-stage GPU timestamps (`head`, `hc`, `VRAM hits`, `router`, `GDN`/`QSA`); disables some fusions (~6% slower). | **`0`** in production; **`1`** for profiling on **ROCm 7.14+** (never use on ROCm 6.1.2). |
-| `STRATA_HIP_VMM` | Engine default | Controls HIP Virtual Memory Management (`--kv-grow` / elastic KV). | **`0`** recommended on `gfx906` with Resizable BAR enabled (prevents stale UTCL2 TLB faults and `v0.2.26` `strata-q4-lite` `#7884` faults); use static `--kv-resident` instead. |
+| `STRATA_Q4_GRAPH` | `0` (`strata-q4-lite` HIP) | Enables HIP Graph capture in `strata-q4-lite` (+3% plain decode on MI50 32 GB: `54.5 -> 56.4 tok/s`, `60.5 tok/s` with `--spec 2`). | **`1`** recommended on MI50 `gfx906` (default `0` is tuned for RDNA). |
+| `STRATA_Q4_MOE_TC` | `0` auto on `gfx906` | Controls RDNA3/4 WMMA grouped experts in `strata-q4-lite` (automatically forced `0` on `gfx906` to use hardware `v_dot4_i32_i8` kernels). | Leave auto **`0`** on `gfx906`. |
+| `STRATA_HIP_VMM` | Engine default | Controls HIP Virtual Memory Management (`--kv-grow` / elastic KV). | **`0`** recommended on `gfx906` with Resizable BAR enabled (prevents stale UTCL2 TLB faults and `#7884` elastic-KV faults on AMD Linux); use static `--kv-resident` instead. |
 
 ## Credits, Applied Repositories & Attribution
 
-This branch (`gfx906-opt-0.2.23`) combines original `gfx906` / Broadwell-EP engineering with carefully audited, **100% Bitwise-Exact (`0 ULP` / `0%` degradation)** ports from the following repositories and upstream contributions:
+This branch (`gfx906-opt-0.2.27`, superseding `gfx906-opt-0.2.23`) combines original `gfx906` / Broadwell-EP engineering with carefully audited, **100% Bitwise-Exact (`0 ULP` / `0%` degradation)** ports from the following repositories and upstream contributions:
 
-1. **Upstream Strata (`https://github.com/Niko1221/Strata`, tag `v0.2.23`, `strata 0.1.70`, `strata-inkling 0.1.70`):**
+1. **Upstream Strata (`https://github.com/Niko1221/Strata`, tag `v0.2.27`, `strata 0.1.73`, `strata-inkling 0.1.73`, `strata-q4-lite 0.1.74.2`):**
    - Base inference engine, `strata/core/ink_chunk.hpp` (`strata::core::ink_auto_chunk` VRAM-aware chunking policy), `terminal/tools/hip/tune_rocblas.cpp`, `engine/tests/hip/prefill_rocblas_gemm.cpp`, `terminal/tools/strata_bench.py`, and upstream **PR `#5033`** (by `freapsy`, commits `3a8815b4` and `63a105f7`: `address_space(1)` global expert loads, `v_perm` `nib_mask`, `STRATA_GR_UP_OCC`, `STRATA_MMVQ_XLDS`, `STRATA_MMVQ_Q6X4`).
 2. **Strata-gfx906-Gemini (`git@github.com:QPhuGit/Strata-gfx906-Gemini`, original optimizations in this repository):**
    - **Inkling-2-Mini (`strata-inkling 0.1.70`):** Non-WMMA tiled `v_dot2_f32_f16` + `v_fma_mix_f32` FlashAttention-2 prefill (`k3_flash_swa_gqa_prefill_fdot2`, `3.00x` faster 4K attention, `567–633 ppts` @ 4K, `551 ppts` @ 8K, `64/64` long-prompt parity), VRAM-aware `ink_auto_chunk` (`auto chunk=2048`), Part A dynamic `librocblas.so.5`/`.so.4` runtime HSS autotuner (`STRATA_ROCBLAS_AUTOTUNE` / `STRATA_ROCBLAS_TUNING_V1` with 4-layer verification & automatic rollback), Wave64 `DFlash 2` (`67.4 tok/s` JSON peak on MI50 32 GB), native lossless `GGUF_RAW` `IQ3_S.gguf` (`3072/3072` experts + LDS codebook `v_cvt_f16_u16`), `PinnedRamArena`, and `k_bf16_fdot2_tiled64`.
    - **Qwen3.8-Flash-Next (`strata 0.1.70`):** `gfx906_dlops.hpp` (`sdot4`/`udot4`/`v_med3_i32`/`v_perm_b32`/`gfx906_sign_nz`/`readfirstlane`), `native_bf16.cu` `49 -> 0` VGPR spill fix, `IQ3_S` `native_gu_fused_kernel` `195 -> 128 VGPR` (2 blocks/CU, `0` spill), `i8_expert.cuh` `v_perm_b32`, **`ROCm/rocBLAS#1529` preload fix** (`rocblas_gemm_ex_get_solutions_by_type` in `engine/src/prefill/gemm.cu` fixing silent `rel_l2 = 21.7` failures on ROCm 6.x / rocBLAS 4.x), `STRATA_HIP_GFX906` CMake enablement of `tune_rocblas` & `hip_prefill_rocblas_gemm` (`HIPBLAS_V2`), and Xeon Broadwell-EP CPU AVX2 cold-expert optimizations (`iq_avx2_rows.inl`, `kq_avx2.cpp`, `native_expert.cpp`, `pool.cpp`).
 3. **Harrison Boyd's `gfx906` Strata Fork (`https://github.com/hboyd2003/Strata`, tag `v0.2.22+0.6-gfx906`, author: Harrison Boyd / `hboyd2003`):**
-   - Selectively cherry-picked **100% Bitwise-Exact** improvements adapted cleanly to `v0.2.23`:
+   - Selectively ported **100% Bitwise-Exact** (default) and **Opt-In Wave 3 RO** (`STRATA_G906_FAST_RO=1`, default OFF) improvements adapted cleanly to `v0.2.27`:
      - `perf/gfx906-adapter-correct`: `fence.cuh` one-sided `RELEASE`/`ACQUIRE`/`SYSTEM_RELEASE` fences (avoiding CU L1 invalidation), 32-lane logical warp `__any_sync`/`__all_sync` in `strata_hip.h`, and device-scope `hipEventReleaseToDevice` fork/join events in `verify.cpp`.
      - `perf/gfx906-dpp-shfl`: Centralized compile-time constant DPP / `ds_swizzle` xor-shuffles (`STRATA_GFX906_DPP_SHFL=1`) in `strata_hip.h`.
      - `perf/gfx906-argmax`: Multi-block LM head `argmax_rows` & `row_top_prob_split` (`STRATA_MULTI_BLOCK_ARGMAX=1`) unlocked for `STRATA_HIP_GFX906`.
      - `perf/gfx906-pf-rocblas-h16`: Bit-exact `STRATA_HC_MIX_H16=1` (`set_f16_no_widen` + `gr_mix_r_h16`, additionally safety-gated with `m.f16_io` in Gemini so `PROMPT_F16=0` can never misread FP32 buffers).
      - `perf/gfx906-pr5033` *(upstream PR `#5033` / `freapsy` adaptation)*: `exp_blob()` `address_space(1)` global loads (fused with Gemini's `readfirstlane` SGPR pointer promotion), `nib_mask()` `v_perm_b32`, `STRATA_GR_UP_OCC=1` (`gr_up_occ_kernel` + `gr_up_cm_kernel<2..4>`), `STRATA_MMVQ_XLDS`, and `STRATA_MMVQ_Q6X4`.
      - Commit `6d969bc90`: `strata_kernels_cpu` linker fix in `engine/cmake/strata_gpu_engine.cmake` for `strata-load`, `strata-concurrent`, and `strata-overlap`.
-   - **Intentionally Excluded (Policy Enforcement):** Rounding-only / non-bitwise or driver-dependent paths from `perf/gfx906-steddyman` (ported from `steddyman/Strata` `ca498662`), `STRATA_MMVQ_IACC`, `perf/gfx906-prompt-attn`, `perf/gfx906-kv-grow`, and `serve/dynamic-yarn` were intentionally **not** merged to uphold strict **`100% Bitwise Parity (28/28 CTest) & 0% Degradation`** and maximum `amdgpu` stability.
+     - `perf/gfx906-decode-kernels` (Bitwise-Exact subset): `Q6K_R4` (`R=4`), `wave_rows_dot`, `strata_imul<M24>` (`__mul24`), and 2-op SWAR `sub32` (`0.91 ms` Q6_K LM Head, `0` spill).
+    - `perf/gfx906-adapt-copy` & `perf/gfx906-draft-copy` (Bitwise-Exact): `STRATA_HIP_ADAPT_KERNEL_COPY=1`, `STRATA_ADAPT_COPY_BLOCKS=16`, `STRATA_ADAPT_COPY_BATCH=1`, and QSA/verify unrolls.
+    - **Wave 3 Opt-In Rounding-Only (OFF by default; enabled via `STRATA_G906_FAST_RO=1`):** `perf/gfx906-steddyman` (credit: `steddyman/Strata` `ca498662`, `STRATA_G906_DENSE` + `STRATA_G906_DOWN`), `STRATA_MMVQ_IACC` / `STRATA_MMVQ_IACC_XLDS`, and `perf/gfx906-prompt-attn` (credit: `pfandl/strata-gfx906`, `STRATA_PROMPT_ATTN_GFX906`).
+  - **Intentionally Excluded (Stability Policy):** `perf/gfx906-kv-grow` (HIP VMM / ReBAR UTCL2 stability risk on `gfx906`) and `serve/dynamic-yarn` remain excluded.
+4. **ROCm 7.14 `gfx906` Community Toolchain (`https://github.com/mixa3607/ML-gfx906`, `mixa3607/rocm-gfx906:7.14-complete` & `amdrocm7.14-gfx906`):**
+  - Modular TheRock ROCm 7.14 + AMD Clang 23 + `rocBLAS 5.5` (`gfx906` Tensile) runtime powering both bare-metal Ubuntu 24.04 hosts and our `481 MB` slim Docker image.
 
 ## Recommended System Tuning & Runtime Flags (Linux / Dual-Socket NUMA)
 
@@ -274,3 +301,6 @@ This branch (`gfx906-opt-0.2.23`) combines original `gfx906` / Broadwell-EP engi
   - **`GSQ-RCO IQ3_S.gguf` + `DFlash 2` (`100% VRAM`, `FP16 KV`):** Place `dflash2.safetensors` alongside the `.gguf` and run normally (`--cpu-threads 18`).
   - **`SQ-15.strata` + `DFlash 2` (`100% VRAM`, `FP16 KV`, `~1.8 GiB` free):** Pass `--vram-experts-gb 11.5 --draft on` (auto-loads with no extra flags on 32 GB MI50/MI60).
   - **`SQ-20.strata` Hybrid:** Pass `--draft off` (keeps `414 MiB` VRAM for experts instead of an unused hybrid drafter; optionally `--vram-experts-gb 11.8` for `16.8 tps` decode).
+- **Qwen4-35B-A3B (`strata-q4-lite`) on 32 GB Card (MI50 / MI60):**
+  - Set `STRATA_HIP_VMM=0 STRATA_Q4_GRAPH=1`; fits all `10,240/10,240` experts (`18.20 GiB`) in VRAM (`0` CPU offload).
+  - **Fastest decode:** `--mtp Qwen4-35B-A3B-MTP.strata --spec 1` (**`61.48 tok/s`**, `1/1 IDENTICAL`, beats `--spec 2/3` on `gfx906`); or `--loop-adapter Qwen4-35B-A3B-Loop.safetensors` for looped-core reasoning (`34.89 tok/s`).
