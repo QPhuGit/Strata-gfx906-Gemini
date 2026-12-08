@@ -1,6 +1,6 @@
 # Docker Guide for Strata-gfx906-Gemini (`qphu/strata-gfx906-gemini`)
 
-Official container guide for running and manually building **Strata-gfx906-Gemini `v2.2.0` (Strata `v0.2.27`)** on **AMD Vega 20 (`gfx906`)** GPUs:
+Official container guide for running and manually building **Strata-gfx906-Gemini `v2.2.1` (Strata `v0.2.27`)** on **AMD Vega 20 (`gfx906`)** GPUs:
 - **Supported GPUs:** AMD Instinct MI50 16 GB / 32 GB, Instinct MI60 32 GB, Radeon VII, Radeon Pro VII.
 - **Ultra-Slim Footprint:** **`~2.39 GB` unpacked / `~481 MB` compressed** on slim `ubuntu:24.04` + **ROCm 7.14** (`librocblas 5.5` + `HIP 7.14`).
 - **Ships ALL 4 Engines + Diagnostics (`/usr/local/bin/`) — 100% Bitwise-Exact Default (`0` VGPR Spills):**
@@ -132,9 +132,9 @@ Uses `STRATA_PORTABLE=ON` (`-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGM
 DOCKER_BUILDKIT=1 docker build \
   -f tools/docker/gfx906/Dockerfile \
   --build-arg STRATA_COMMIT="$(git rev-parse HEAD)" \
-  --build-arg STRATA_VERSION="2.2.0-strata0.2.27-rocm7.14" \
+  --build-arg STRATA_VERSION="2.2.1-strata0.2.27-rocm7.14" \
   --build-arg STRATA_PORTABLE=ON \
-  -t qphu/strata-gfx906-gemini:2.2.0 \
+  -t qphu/strata-gfx906-gemini:2.2.1 \
   -t qphu/strata-gfx906-gemini:latest \
   .
 ```
@@ -144,7 +144,7 @@ DOCKER_BUILDKIT=1 docker build \
 DOCKER_BUILDKIT=1 docker build \
   -f tools/docker/gfx906/Dockerfile \
   --build-arg STRATA_COMMIT="$(git rev-parse HEAD)" \
-  --build-arg STRATA_VERSION="2.2.0-strata0.2.27-rocm7.14-native" \
+  --build-arg STRATA_VERSION="2.2.1-strata0.2.27-rocm7.14-native" \
   --build-arg STRATA_PORTABLE=OFF \
   -t strata-gfx906-gemini:native \
   .
@@ -156,7 +156,7 @@ DOCKER_BUILDKIT=1 docker build \
   -f tools/docker/gfx906/Dockerfile \
   --build-arg ROCM_IMAGE="docker.io/mixa3607/rocm-gfx906:7.14-complete" \
   --build-arg STRATA_COMMIT="$(git rev-parse HEAD)" \
-  --build-arg STRATA_VERSION="2.2.0-strata0.2.27-rocm7.14" \
+  --build-arg STRATA_VERSION="2.2.1-strata0.2.27-rocm7.14" \
   --build-arg STRATA_PORTABLE=ON \
   -t qphu/strata-gfx906-gemini:v0.2.27-rocm7.14 \
   .
@@ -171,7 +171,7 @@ DOCKER_BUILDKIT=1 docker build \
 | `STRATA_PORTABLE` | `ON` | `ON`: portable AVX2+FMA+F16C (`GGML_NATIVE=OFF`) for Docker Hub; `OFF`: `-march=native` |
 | `CMAKE_HIP_FLAGS` | *(empty)* | Extra compiler flags passed to HIP compilation |
 | `STRATA_COMMIT` | *(empty)* | Git revision stamped into OCI image labels |
-| `STRATA_VERSION` | `v2.2.0-strata0.2.27-rocm7.14` | Version tag stamped into OCI image labels |
+| `STRATA_VERSION` | `v2.2.1-strata0.2.27-rocm7.14` | Version tag stamped into OCI image labels |
 
 ---
 
@@ -181,10 +181,10 @@ DOCKER_BUILDKIT=1 docker build \
 
 All tags for a release point to the same OCI digest (`~2.39 GB` unpacked / `~481 MB` compressed on Docker Hub):
 
-| Tag Pattern | Type | Policy & When to Bump | Example (`v2.2.0` / `v0.2.27`) |
+| Tag Pattern | Type | Policy & When to Bump | Example (`v2.2.1` / `v0.2.27`) |
 | --- | --- | --- | --- |
-| `MAJOR.MINOR.PATCH` | Immutable | Pin for reproducible deployments. Bump `PATCH` for Docker/packaging or kernel fixes on the same upstream Strata version. | `2.2.0` |
-| `MAJOR.MINOR.PATCH-strata<UP>-rocm<VER>` | Immutable | Full provenance combining fork SemVer, upstream Strata version, and ROCm runtime version. | `2.2.0-strata0.2.27-rocm7.14` |
+| `MAJOR.MINOR.PATCH` | Immutable | Pin for reproducible deployments. Bump `PATCH` for Docker/packaging or kernel fixes on the same upstream Strata version. | `2.2.1` |
+| `MAJOR.MINOR.PATCH-strata<UP>-rocm<VER>` | Immutable | Full provenance combining fork SemVer, upstream Strata version, and ROCm runtime version. | `2.2.1-strata0.2.27-rocm7.14` |
 | `MAJOR.MINOR` | Floating | Tracks the latest `PATCH` fix in the same minor series. Bump `MINOR` when rebasing to a newer upstream Strata release or adding major optimizations/engines. | `2.2` |
 | `MAJOR` | Floating | Tracks the latest compatible `2.x.x` release. Bump `MAJOR` for breaking changes (e.g., ROCm major upgrade or volume/entrypoint changes). | `2` |
 | `v<UP>-rocm<VER>` | Floating | Convenience alias tracking the latest verified build for that upstream Strata + ROCm pairing. | `v0.2.27-rocm7.14` |
@@ -195,24 +195,24 @@ All tags for a release point to the same OCI digest (`~2.39 GB` unpacked / `~481
 Build, run all 5 MI50 GPU smoke tests (`strata-device`, `strata`, `tune_rocblas`, `strata-inkling --selfcheck`, `strata-q4-lite`/`strata-q4-gguf`/`strata-topo`), tag all 6 SemVer aliases, and push to Docker Hub:
 ```bash
 # Dry-run locally (build + GPU smoke-tests + local tags, no push):
-tools/docker/gfx906/release.sh 2.2.0 --upstream 0.2.27 --rocm 7.14 --no-push
+tools/docker/gfx906/release.sh 2.2.1 --upstream 0.2.27 --rocm 7.14 --no-push
 
-# Official release to Docker Hub (2.2.0, 2.2, 2, 2.2.0-strata0.2.27-rocm7.14, v0.2.27-rocm7.14, latest):
-tools/docker/gfx906/release.sh 2.2.0 --upstream 0.2.27 --rocm 7.14
+# Official release to Docker Hub (2.2.1, 2.2, 2, 2.2.1-strata0.2.27-rocm7.14, v0.2.27-rocm7.14, latest):
+tools/docker/gfx906/release.sh 2.2.1 --upstream 0.2.27 --rocm 7.14
 ```
 
 ### 3.3 Manual Tag & Push to Docker Hub
 
 ```bash
 IMG="qphu/strata-gfx906-gemini"
-docker tag "${IMG}:latest" "${IMG}:2.2.0"
+docker tag "${IMG}:latest" "${IMG}:2.2.1"
 docker tag "${IMG}:latest" "${IMG}:2.2"
 docker tag "${IMG}:latest" "${IMG}:2"
-docker tag "${IMG}:latest" "${IMG}:2.2.0-strata0.2.27-rocm7.14"
+docker tag "${IMG}:latest" "${IMG}:2.2.1-strata0.2.27-rocm7.14"
 docker tag "${IMG}:latest" "${IMG}:v0.2.27-rocm7.14"
 
 docker login
-for tag in 2.2.0 2.2 2 2.2.0-strata0.2.27-rocm7.14 v0.2.27-rocm7.14 latest; do
+for tag in 2.2.1 2.2 2 2.2.1-strata0.2.27-rocm7.14 v0.2.27-rocm7.14 latest; do
   docker push "${IMG}:${tag}"
 done
 ```

@@ -1,0 +1,64 @@
+From bea69ad98e3fffc1e3389258e467c415bebd4a9d Mon Sep 17 00:00:00 2001
+From: Quoc Phu <n.quocphu@gmail.com>
+Date: Sat, 5 Dec 2026 19:28:26 +0700
+Subject: [PATCH 2/7] gfx906(v0.2.27): fix HIP __forceinline__/<cstdint> in
+ kv_fp8/qsa_decode_attn/kv_stream & add cudaErrorInvalidValue alias
+
+---
+ engine/include/strata/kernels/kv_fp8.hpp      |  4 ++++
+ .../strata/platform/hip_compat/strata_hip.h   | 24 +++++++++++++++++++
+ 2 files changed, 28 insertions(+)
+
+diff --git a/engine/include/strata/kernels/kv_fp8.hpp b/engine/include/strata/kernels/kv_fp8.hpp
+index 4a5c8447d..078e39286 100644
+--- a/engine/include/strata/kernels/kv_fp8.hpp
++++ b/engine/include/strata/kernels/kv_fp8.hpp
+@@ -12,6 +12,10 @@
+ // text they were: the macros below are empty / false there.  The format is a process-wide switch (the engine runs one KV
+ // format): kv_fp8_enabled() is what `QsaAttnPools::fp8` takes at construction and what the INT8 append / gather launchers read.
+ #pragma once
++#include <cstdint>
++#if defined(__HIPCC__) && !defined(__forceinline__)
++#define __forceinline__ inline __attribute__((always_inline))
++#endif
+ 
+ #include <cstdint>
+ #include <cstring>
+diff --git a/engine/include/strata/platform/hip_compat/strata_hip.h b/engine/include/strata/platform/hip_compat/strata_hip.h
+index cd8496b3a..be7a52e9c 100644
+--- a/engine/include/strata/platform/hip_compat/strata_hip.h
++++ b/engine/include/strata/platform/hip_compat/strata_hip.h
+@@ -26,6 +26,30 @@
+ // ---- runtime: types and constants ------------------------------------------------------------------------
+ #define cudaError_t hipError_t
+ #define cudaSuccess hipSuccess
++#ifndef cudaErrorInvalidValue
++#define cudaErrorInvalidValue hipErrorInvalidValue
++#endif
++#ifndef cudaErrorInvalidDevice
++#define cudaErrorInvalidDevice hipErrorInvalidDevice
++#endif
++#ifndef cudaErrorNotSupported
++#define cudaErrorNotSupported hipErrorNotSupported
++#endif
++#ifndef cudaErrorInvalidConfiguration
++#define cudaErrorInvalidConfiguration hipErrorInvalidConfiguration
++#endif
++#ifndef cudaErrorInvalidDevicePointer
++#define cudaErrorInvalidDevicePointer hipErrorInvalidDevicePointer
++#endif
++#ifndef cudaErrorPeerAccessNotEnabled
++#define cudaErrorPeerAccessNotEnabled hipErrorPeerAccessNotEnabled
++#endif
++#ifndef cudaErrorHostMemoryAlreadyRegistered
++#define cudaErrorHostMemoryAlreadyRegistered hipErrorHostMemoryAlreadyRegistered
++#endif
++#ifndef cudaErrorHostMemoryNotRegistered
++#define cudaErrorHostMemoryNotRegistered hipErrorHostMemoryNotRegistered
++#endif
+ #define cudaErrorNotReady hipErrorNotReady
+ #define cudaErrorMemoryAllocation hipErrorOutOfMemory
+ #define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
+-- 
+2.43.0
+

@@ -1,0 +1,142 @@
+From d4a4372df3aa8339864cd103a27038257682a751 Mon Sep 17 00:00:00 2001
+From: Quoc Phu <n.quocphu@gmail.com>
+Date: Sun, 6 Dec 2026 14:29:36 +0700
+Subject: [PATCH 6/7] gfx906(v0.2.27): port standalone strata-q4-lite (.strata)
+ with hardware v_dot4_i32_i8 (588 ops, 0 spill), Wave64 ballot_sync, non-WMMA
+ fallback (61.5 tok/s MTP --spec 1) & fix Inkling tuned=4 counter
+
+---
+ engine/include/strata/hip_compat/cuda_runtime.h | 7 +++++++
+ engine/include/strata/hip_compat/intrinsics.hpp | 7 ++++++-
+ engine/src/inkling2/hip/ink_hip_blaslt.hpp      | 2 +-
+ engine/src/kernels/cuda/qsa_prompt_attn.cu      | 2 +-
+ engine/src/q4lite/CMakeLists.txt                | 8 +++++++-
+ engine/src/q4lite/q4_engine.cu                  | 2 ++
+ terminal/tools/vision/own/cpu_caps.h            | 5 ++++-
+ 7 files changed, 28 insertions(+), 5 deletions(-)
+
+diff --git a/engine/include/strata/hip_compat/cuda_runtime.h b/engine/include/strata/hip_compat/cuda_runtime.h
+index 4d1b5897a..3698a4a8b 100644
+--- a/engine/include/strata/hip_compat/cuda_runtime.h
++++ b/engine/include/strata/hip_compat/cuda_runtime.h
+@@ -175,3 +175,10 @@ inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
+ #define cudaMemcpyFromSymbol(dst, symbol, ...) hipMemcpyFromSymbol(dst, HIP_SYMBOL(symbol), __VA_ARGS__)
+ 
+ #include "intrinsics.hpp"
++
++#if defined(__HIPCC__) && !defined(STRATA_FENCE_FUNCS_DEFINED)
++#define STRATA_FENCE_FUNCS_DEFINED 1
++static __device__ __forceinline__ void strata_fence_release() { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent"); }
++static __device__ __forceinline__ void strata_fence_acquire() { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); }
++static __device__ __forceinline__ void strata_fence_system_release() { __builtin_amdgcn_fence(__ATOMIC_RELEASE, ""); }
++#endif
+diff --git a/engine/include/strata/hip_compat/intrinsics.hpp b/engine/include/strata/hip_compat/intrinsics.hpp
+index f81575240..6fb8ec646 100644
+--- a/engine/include/strata/hip_compat/intrinsics.hpp
++++ b/engine/include/strata/hip_compat/intrinsics.hpp
+@@ -25,7 +25,7 @@ __device__ __forceinline__ int dp4a(int a, int b, int c) {
+     // both packed operands signed to preserve CUDA __dp4a semantics; keep the
+     // portable path for other HIP compilers/targets.
+     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
+-#elif (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)) && __has_builtin(__builtin_amdgcn_sdot4)
++#elif (defined(__gfx906__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)) && __has_builtin(__builtin_amdgcn_sdot4)
+     // RDNA2 has no sudot4 (that is gfx11+), but it has the plain signed v_dot4_i32_i8 (dot1-insts): the same
+     // signed x signed byte products accumulated modulo 2^32, no clamp.
+     return __builtin_amdgcn_sdot4(a, b, c, false);
+@@ -133,7 +133,12 @@ __device__ __forceinline__ T shfl_sync(uint32_t mask, T value, int source_lane,
+ 
+ __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
+     require_full_wave_mask(mask);
++#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
++    const unsigned long long b = __ballot(predicate);
++    return static_cast<unsigned>((__lane_id() >= 32) ? (b >> 32) : b);
++#else
+     return static_cast<unsigned>(__ballot(predicate));
++#endif
+ }
+ 
+ }  // namespace strata::hip_compat
+diff --git a/engine/src/inkling2/hip/ink_hip_blaslt.hpp b/engine/src/inkling2/hip/ink_hip_blaslt.hpp
+index afa5d7df5..07958076d 100644
+--- a/engine/src/inkling2/hip/ink_hip_blaslt.hpp
++++ b/engine/src/inkling2/hip/ink_hip_blaslt.hpp
+@@ -1279,7 +1279,7 @@ private:
+             {
+                 std::lock_guard<std::mutex> tl(rb_table_mu_);
+                 rows = rb_table_.size();
+-                for (const auto& kv : rb_table_) if (kv.second->sol.load(std::memory_order_relaxed) > 0) ++tuned;
++                for (const auto& kv : rb_table_) if (kv.second->sol.load(std::memory_order_relaxed) != 0) ++tuned;
+             }
+             rb_tuner_active_ = (rows > 0) || (rb_autotune_ > 0 && rb_beta_ok_);
+             if (rb_verbose_ >= 1 || rb_autotune_ > 0 || rb_tuner_active_) {
+diff --git a/engine/src/kernels/cuda/qsa_prompt_attn.cu b/engine/src/kernels/cuda/qsa_prompt_attn.cu
+index f8cffc3c6..bbafc2272 100644
+--- a/engine/src/kernels/cuda/qsa_prompt_attn.cu
++++ b/engine/src/kernels/cuda/qsa_prompt_attn.cu
+@@ -2491,7 +2491,7 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
+ 
+ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
+-#if defined(STRATA_HIP_GFX906)
++#if defined(STRATA_HIP_GFX906) && !defined(STRATA_KV_FP8)
+     if (qsa_prompt_attn_gfx906_batch(q, pools, ids, steps, cap, s, attn, n_q, stream)) return true;
+ #endif
+     if (n_q <= 0) return true;
+diff --git a/engine/src/q4lite/CMakeLists.txt b/engine/src/q4lite/CMakeLists.txt
+index 952227ab2..429822874 100644
+--- a/engine/src/q4lite/CMakeLists.txt
++++ b/engine/src/q4lite/CMakeLists.txt
+@@ -84,7 +84,13 @@ if(Q4LITE_HIP)
+   set_source_files_properties(${_q4_cu_files} ${engine_root}/src/kernels/cuda/mla_latent_attn.cu PROPERTIES LANGUAGE HIP)
+   add_library(q4lite_hip_rt INTERFACE)
+   target_include_directories(q4lite_hip_rt BEFORE INTERFACE "${_hc}" "${engine_root}/include")
+-  target_compile_definitions(q4lite_hip_rt INTERFACE STRATA_USE_HIP=1 STRATA_WMMA_GFX11=1)
++  target_compile_definitions(q4lite_hip_rt INTERFACE STRATA_USE_HIP=1)
++  if(Q4LITE_HIP_ARCH MATCHES "gfx11|gfx12")
++    target_compile_definitions(q4lite_hip_rt INTERFACE STRATA_WMMA_GFX11=1)
++  endif()
++  if(Q4LITE_HIP_ARCH MATCHES "gfx906")
++    target_compile_definitions(q4lite_hip_rt INTERFACE STRATA_HIP_GFX906=1)
++  endif()
+   file(TO_CMAKE_PATH "${_hc}/cuda_runtime.h" _hc_force)
+   file(TO_CMAKE_PATH "${_hc}/cuda_fp16.h" _hc_force_fp16)
+   target_compile_options(q4lite_hip_rt INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:-include>" "$<$<COMPILE_LANGUAGE:CXX>:${_hc_force}>"
+diff --git a/engine/src/q4lite/q4_engine.cu b/engine/src/q4lite/q4_engine.cu
+index 8f18f0464..cd22bc8da 100644
+--- a/engine/src/q4lite/q4_engine.cu
++++ b/engine/src/q4lite/q4_engine.cu
+@@ -169,6 +169,8 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
+             } else {
+                 ling32::gpu::g_w2_pack = 0;
+             }
++        } else {
++            opt.moe_tc = 0;
+         }
+     }
+ #endif
+diff --git a/terminal/tools/vision/own/cpu_caps.h b/terminal/tools/vision/own/cpu_caps.h
+index 839c0143a..10902b588 100644
+--- a/terminal/tools/vision/own/cpu_caps.h
++++ b/terminal/tools/vision/own/cpu_caps.h
+@@ -4,6 +4,9 @@
+ // the fp16 helpers), written here because f-own-3v is not based on f-own-2a; when the branches meet the file is deleted and the includes point at
+ // include/strata/quant/.
+ #pragma once
++#if defined(__x86_64__) && !defined(_MSC_VER)
++#include <cpuid.h>
++#endif
+ 
+ #include <cstdint>
+ #include <cstdlib>
+@@ -55,7 +58,7 @@ inline Caps probe() {
+     c.avx = __builtin_cpu_supports("avx");      // libgcc tests the OS ymm state for it
+     c.avx2 = __builtin_cpu_supports("avx2");
+     c.fma = __builtin_cpu_supports("fma");
+-    c.f16c = __builtin_cpu_supports("f16c");
++    { unsigned int a_ = 0, b_ = 0, c_ = 0, d_ = 0; c.f16c = __get_cpuid(1, &a_, &b_, &c_, &d_) && ((c_ & (1u << 29)) != 0u); }
+     c.avx512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl");
+     return c;
+ }
+-- 
+2.43.0
+

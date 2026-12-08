@@ -1089,22 +1089,24 @@ index ee9b22599..addaf8b25 100644
 +#define cudaDeviceGetP2PAttribute hipDeviceGetP2PAttribute
 +#endif
 diff --git a/engine/include/strata/prefill/gemm.hpp b/engine/include/strata/prefill/gemm.hpp
-index 10e0b4795..c53a30c6a 100644
+index 10e0b4795..20c4addac 100644
 --- a/engine/include/strata/prefill/gemm.hpp
 +++ b/engine/include/strata/prefill/gemm.hpp
-@@ -64,6 +64,7 @@ public:
+@@ -64,6 +64,8 @@ public:
      /// and bf16() / f16() / native() run the GEMM with FP16 out (rocBLAS's tuned kernels there), widened in place in
      /// Y's own rows.  Off (default): every call is what it was.  Set by Prefill::init, together with set_act_f16.
      void set_f16_io(bool on) { f16_io_ = on; }
-+    void set_f16_no_widen(bool on) { f16_no_widen_ = on; }
++    void set_f16_no_widen(bool on) { f16_no_widen_ = on; if (on) f16_no_widen_hit_ = false; }
++    bool f16_no_widen_hit() const { return f16_no_widen_hit_; }
  
      /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
      void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
-@@ -115,6 +116,7 @@ private:
+@@ -115,6 +117,8 @@ private:
      void* mxfp8_state_ = nullptr;     // CUDA 12.8+ sm_120+: cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill state
      size_t ws_bytes_ = 0;
      bool f16_io_ = false;
 +    bool f16_no_widen_ = false;
++    bool f16_no_widen_hit_ = false;
      /// cuBLAS 12 answers the default FP16 algorithm of a few (N, K) shapes with CUBLAS_STATUS_INTERNAL_ERROR once
      /// another CUDA device in the process has initialized its context (issue #1650, Turing + Pascal).  A fixed
      /// algorithm (ALGO2) survives that state, but is markedly slower for the wide shapes, so only the shapes that
@@ -8264,7 +8266,7 @@ index b54b0730d..538f4ed4e 100644
  class Parser {
  public:
 diff --git a/engine/src/prefill/gemm.cu b/engine/src/prefill/gemm.cu
-index daa373976..0b34592ff 100644
+index daa373976..c77864d9f 100644
 --- a/engine/src/prefill/gemm.cu
 +++ b/engine/src/prefill/gemm.cu
 @@ -1,6 +1,9 @@
@@ -8287,7 +8289,7 @@ index daa373976..0b34592ff 100644
  #include <rocblas/rocblas.h>
  #include <filesystem>
  #include <map>
-@@ -116,6 +122,94 @@ __global__ void widen_rows_f16(float* __restrict__ Y, int64_t n, int64_t ldy, in
+@@ -116,6 +122,106 @@ __global__ void widen_rows_f16(float* __restrict__ Y, int64_t n, int64_t ldy, in
          __syncthreads();
      }
  }
@@ -8360,6 +8362,18 @@ index daa373976..0b34592ff 100644
 +    }
 +}
 +
++__global__ void unscale_f16_packed_gfx906(float* __restrict__ Y, int64_t n, int64_t ldy) {
++    if (!g_any_row_shifted) return;
++    __half* h = reinterpret_cast<__half*>(Y + (int64_t) blockIdx.x * ldy);
++    for (int64_t c = threadIdx.x; c < n; c += blockDim.x) {
++        const int shift = (c < 65536) ? (int) g_w_row_shift[c] : 0;
++        if (shift != 0) {
++            const float raw = __half2float(h[c]);
++            h[c] = __float2half_rn(strata::kernels::gfx906::scale_pow2_f32(raw, -shift));
++        }
++    }
++}
++
 +__global__ void widen_rows_f16_unscale_gfx906(float* __restrict__ Y, int64_t n, int64_t ldy, int count_nonfinite) {
 +    float* y = Y + (int64_t) blockIdx.x * ldy;
 +    const __half* h = reinterpret_cast<const __half*>(y);
@@ -8382,7 +8396,7 @@ index daa373976..0b34592ff 100644
  // BF16 weight rows -> FP16, saturated (bench/results/2026-10-04-rdna2-fp16-prompt: none leaves FP16's range)
  __global__ void bf16_to_f16_rows(const uint16_t* __restrict__ s, __half* __restrict__ d, int64_t n) {
      for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
-@@ -604,6 +698,13 @@ std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
+@@ -604,6 +710,13 @@ std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
      }
      // rocBLAS loads its kernel library on the first product through a handle; a solution-index call before that
      // fails (rocblas_status_internal_error) although the index is valid.  One tiny default product opens it.
@@ -8396,19 +8410,30 @@ index daa373976..0b34592ff 100644
      {
          uint16_t* tiny = nullptr;
          if (hipMalloc(&tiny, 4 * 64 * 64 * 2) == hipSuccess) {
-@@ -1174,8 +1275,19 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
+@@ -1174,8 +1287,30 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
          if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
          for (int64_t r0 = 0; r0 < N; r0 += rows) {
              const int64_t n = std::min(rows, N - r0);
 +#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
 +            bf16_to_f16_rows_scaled_gfx906<<<(unsigned) n, 256, 0, (cudaStream_t) stream_>>>(W + r0 * K, (__half*) scratch_, n, K);
 +            const float one = 1.0f, zero = 0.0f;
-+            ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) T, (int) K, &one, scratch_,
-+                            CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &zero, Y + r0, CUDA_R_16F, (int) (2 * ldy),
-+                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-+               "cublasGemmEx f16 out scaled");
-+            static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
-+            widen_rows_f16_unscale_gfx906<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y + r0, n, ldy, dbg_nan ? 1 : 0);
++            bool done_g906 = false;
++#if defined(STRATA_ROCBLAS_AVAILABLE)
++            done_g906 = try_rocblas_f16o(rocblas_state_, X, scratch_, Y + r0, T, n, K, ldy);
++#endif
++            if (!done_g906) {
++                ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) T, (int) K, &one, scratch_,
++                                CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &zero, Y + r0, CUDA_R_16F, (int) (2 * ldy),
++                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
++                   "cublasGemmEx f16 out scaled");
++            }
++            if (f16_no_widen_ && r0 == 0 && n == N) {
++                unscale_f16_packed_gfx906<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y, n, ldy);
++                f16_no_widen_hit_ = true;
++            } else {
++                static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
++                widen_rows_f16_unscale_gfx906<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y + r0, n, ldy, dbg_nan ? 1 : 0);
++            }
 +#else
              bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>(W + r0 * K, (__half*) scratch_, n * K);
              f16_inplace(X, scratch_, Y + r0, T, n, K, ldy);
@@ -8416,11 +8441,11 @@ index daa373976..0b34592ff 100644
          }
          return;
      }
-@@ -1470,6 +1582,7 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
+@@ -1470,6 +1605,7 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
             "cublasGemmEx f16 out");
      }
-+    if (f16_no_widen_) return;
++    if (f16_no_widen_) { f16_no_widen_hit_ = true; return; }
      static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
      widen_rows_f16<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y, N, ldy, dbg_nan ? 1 : 0);
      if (dbg_nan) {   // debug only: a sync per GEMM
@@ -8560,7 +8585,7 @@ index e42f75184..fb4584ae7 100644
  #if defined(__HIPCC__)
  // gfx11 (Aurora): the signs from a shared-memory table instead of the compare / subtract emulation.  An entry (one per
 diff --git a/engine/src/prefill/prefill.cpp b/engine/src/prefill/prefill.cpp
-index 1dc4cd428..01ed43d73 100644
+index 1dc4cd428..ac99ce9fe 100644
 --- a/engine/src/prefill/prefill.cpp
 +++ b/engine/src/prefill/prefill.cpp
 @@ -1061,6 +1061,12 @@ inline bool gr_unfused() {
@@ -8576,18 +8601,20 @@ index 1dc4cd428..01ed43d73 100644
  double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
  
  // STRATA_PF_ALLOC_TRACE=1 (diagnostic, no behaviour change; round 0216): the free-memory figure (cudaMemGetInfo) around the prompt path's
-@@ -5361,13 +5367,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
+@@ -5361,13 +5367,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
                      }
                  }
 -                if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
-+                const bool h16_skip = m.f16_io && hc_mix_h16() && !gr_unfused();
++                const bool h16_skip = m.f16_io && hc_mix_h16() && !gr_unfused() && !m.lo16_lo;
++                bool did_h16 = false;
 +                if (!upmixed) {
 +                    m.gemm.set_f16_no_widen(h16_skip);
 +                    if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) {
 +                        m.gemm.set_f16_no_widen(false);
 +                        return false;
 +                    }
++                    did_h16 = h16_skip && m.gemm.f16_no_widen_hit();
 +                    m.gemm.set_f16_no_widen(false);
 +                }
                  pt.mark(kPfHcInj, cs);
@@ -8596,7 +8623,7 @@ index 1dc4cd428..01ed43d73 100644
                  if (upmixed) {
                  } else if (gr_unfused()) {
                      gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
-+                } else if (h16_skip) {
++                } else if (did_h16) {
 +                    gr_mix_r_h16(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
 +                                 m.mixed_bf_lo);
                  } else {

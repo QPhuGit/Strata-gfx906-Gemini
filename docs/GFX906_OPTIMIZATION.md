@@ -1,6 +1,6 @@
 # Strata-gfx906-Gemini: General AMD HIP & Vega 20 (`gfx906`) + AVX2 Optimization Guide
 
-> - **Upstream Base:** Strata `v0.2.27` / Release `v2.2.0` (`strata 0.1.73` + `strata-inkling 0.1.73` + `strata-q4-lite 0.1.74.2` + `strata-q4-gguf` + `strata-topo`, Bare-Metal & Docker ROCm 7.14 + Ubuntu 24.04)
+> - **Upstream Base:** Strata `v0.2.27` / Release `v2.2.1` (`strata 0.1.73` + `strata-inkling 0.1.73` + `strata-q4-lite 0.1.74.2` + `strata-q4-gguf` + `strata-topo`, Bare-Metal & Docker ROCm 7.14 + Ubuntu 24.04)
 > - **Optimization Authors:** Gemini Argon and Neon
 > - **Target Hardware:** General AMD HIP GPUs with dedicated Vega 20 (`gfx906`: Radeon Pro VII / Radeon VII / Instinct MI50 16 GB & 32 GB / MI60) Wave64 DLOPS + x86_64 AVX2-only CPUs (e.g., Dual Intel Xeon E5-2673 v4 Broadwell-EP)
 > - **Quality Guarantee:** **Zero Quality Degradation / 100% Bitwise Parity** — verified with `22/22` CTest parity suites (`0 failures`), `ink_hip_test`, `--selfcheck --verify-hash`, and `DFlash 2` `--spec-check` (`RESULT: identical`, `max|dlogit| = 0`).
@@ -209,13 +209,20 @@ With `strata::core::ink_auto_chunk` (automatic `chunk=2048`, `SWA KV ring=3072` 
   - **4K Prompt:** **`669.60 tok/s`** (`6.05 s`, **+4.1%** vs `v2.0.0`, beating `C_hboyd_matched` without MMQ).
   - **16K Prompt:** **`731.90 tok/s`** (`22.00 s`, **+5.3%** vs `v2.0.0`, within **-0.5%** of `D_hboyd_max_ro`'s `735.70` without MMQ/repack).
 
-#### Release `v2.2.0` Verified on MI50 32 GB (Rebased onto Upstream Strata `v0.2.27`, 4 Engines in Slim ROCm 7.14 Image)
+#### Release `v2.2.1` Verified on MI50 32 GB (Rebased onto Upstream Strata `v0.2.27`, 4 Engines in Slim ROCm 7.14 Image)
 - **Full Bare-Metal & Docker Parity (`Ubuntu 24.04 + ROCm 7.14 + Clang 23 + libstdc++ 13`):**
   - **`strata` (`Qwen3.8-Flash-Next`):** `5/5` strict 100% Bitwise Parity CTests PASS (`16.81 s`), `0` VGPR spills, Wave 1/2A + Wave 3 (`STRATA_G906_FAST_RO=1`).
   - **`strata-inkling` (`Inkling-2-Mini v2`):** `librocblas.so.5` (`5.5.0.cd957402309`, `rows=24, tuned=4`), `DFlash 2`, `auto chunk=2048`, `[selfcheck] PASS`.
   - **`strata-q4-lite` (`Qwen4-35B-A3B-Balanced.strata` standalone `engine/src/q4lite/`):** Unlocked hardware `v_dot4_i32_i8` (`240` ops in `q4_moe.cu.o`, `348` ops in `ling32_kernels.cu.o`, `0` spills), Wave64 half-wave shift in `hip_compat/intrinsics.hpp::ballot_sync`, automatic non-WMMA fallback (`opt.moe_tc = 0` on `gfx906`). Fits all `10,240/10,240` experts (`18.20 GiB`) in MI50 32 GB VRAM: **`56.42 tok/s`** plain (`STRATA_Q4_GRAPH=1`), **`61.48 tok/s`** MTP (`--spec 1`, `x1.13`, `1/1 IDENTICAL`), **`60.49 tok/s`** MTP (`--spec 2` + `STRATA_Q4_GRAPH=1`), **`34.89 tok/s`** Loop adapter (`--loop-adapter`).
   - **`strata-q4-gguf` (`-DSTRATA_GEOMETRY=q4_lite`):** Supports Qwen4 GGUF/pack shards with `STRATA_WITH_LOOP=1` and `STRATA_KV_FP8=1` (guarded flash_next-specific `G=12`/`LR=320` kernels via `!defined(STRATA_KV_FP8)`).
   - **`strata-topo` (`mgpu`):** Fixed Clang 23 / libstdc++ 13 incomplete recursive `std::pair<std::string, Value>` in `json_lite.hpp` (`KeyValue`) and added `cudaDevAttrIntegrated`/`KernelExecTimeout` aliases (`758 GB/s` HBM2 measured).
+
+#### Release `v2.2.1` Critical Bugfix & 5-Gate Full-Vocab Quality Audit (Stock `v0.2.27` vs Gemini `v2.2.1` vs `hboyd`)
+- **Critical `STRATA_HC_MIX_H16=1` Bugfix (`gemm.hpp`, `gemm.cu`, `prefill.cpp`):** Fixed FP32-as-FP16 buffer corruption in the `gfx906` scaled `Gemm::bf16()` path (`f16_no_widen_` was previously skipped while `gr_mix_r_h16` read FP32 as packed `__half2`), added `unscale_f16_packed_gfx906` + `f16_no_widen_hit()` safety invariant, and unlocked `try_rocblas_f16o` for `gfx906` BF16→FP16 GEMMs (`KL` dropped `3.49 -> 0.106` on stress tokens; **`0.00e+00` / `17/17` WinHash bitwise-identical** to `F16_only`).
+- **5-Gate Quality Verification vs Pure Unmodified Upstream `v0.2.27` (`STRATA_DUMP_FIRST_LOGITS` `248,320 × f32` + `--window-hashes` + `needle_bench.py`, MI50 32 GB ROCm 7.14):**
+  - **`Gemini_StrictExact` (`F16=0, FAST_RO=0`):** **`20/20` WinHash (`0.00e+00`)**, **`12/12` Bitwise** on real multi-domain prompts (`100%` Top-5, `12/12` Greedy SHA-256), and **`4/4` Bitwise (`0.00e+00`) up to `37,886` tokens** across all 36 GDN recurrent + 12 QSA layers!
+  - **`Gemini_Golden_F16` (`F16=1, HC_MIX_H16=1, rocBLAS 5.5, FAST_RO=0`):** **`12/12` Bitwise decode** (`56.2 s`, `+30%` faster than `hboyd_C` `73.2 s`); on batched long-context prefill (`2,652 -> 37,886` tokens): **`KL = 2.82e-04 -> 4.65e-04`**, **`4/4` Top-1**, **`20/20` Top-5**, **`0/4` SureFlip**, **`3/3` Needle 32K FOUND** (`34.0 s` @ `22.8K` vs `48.1 s` for `hboyd_D`).
+  - **`Gemini_FastRO` (`STRATA_G906_FAST_RO=1`):** On 12 real prompts: `Med KL = 1.66e-03`, **`98.3%` Top-5** (vs `95.0%` `hboyd_D`), **`0/12` SureFlip** (`51.2 s`); on batched prefill (`2.6K -> 37.9K`): **`KL = 1.43e-04 -> 5.71e-04`** (1.13x–1.98x closer to Stock than `hboyd_D` at every depth!), **`4/4` Top-1**, **`20/20` Top-5**, **`0/4` SureFlip**, **`3/3` Needle 32K FOUND** (`32.4 s` @ `22.8K`, **`+48%` faster** than `hboyd_D`).
 
 ## Environment Variables Reference (`STRATA_*` on AMD `gfx906`)
 

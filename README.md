@@ -7,7 +7,7 @@
 > - **`Qwen4-35B-A3B` (`.strata` & GGUF/pack):** Native `gfx906` Wave64 + hardware `v_dot4_i32_i8` (`588` ops, `0` spill) — all `10,240` experts (`18.2 GiB`) fit in MI50 32 GB VRAM: **`56.4 tok/s`** plain (`STRATA_Q4_GRAPH=1`), **`61.5 tok/s`** MTP (`--spec 1`, `1/1 IDENTICAL`), **`34.9 tok/s`** Loop adapter.
 > - **Full Build Guide, ISA Audit & Benchmarks:** See [**`docs/GFX906_OPTIMIZATION.md`**](docs/GFX906_OPTIMIZATION.md).
 > - **Docker Hub (`qphu/strata-gfx906-gemini`) & Manual Build Guide:** Ultra-slim `481 MB` Ubuntu 24.04 + ROCm 7.14 image shipping all 4 engines: `strata` (Qwen3.8-Flash-Next), `strata-inkling` (Inkling-2-Mini), `strata-q4-lite` (`Qwen4-35B-A3B` `.strata`), and `strata-q4-gguf` (`Qwen4` GGUF/pack) + `strata-topo` — see [`docs/DOCKER_GFX906.md`](docs/DOCKER_GFX906.md) & [`tools/docker/gfx906/`](tools/docker/gfx906/).
-> **General AMD HIP & Vega 20 (`gfx906`) Unified Build — Release `v2.2.0` / Strata `v0.2.27` (`strata 0.1.73` + `strata-inkling 0.1.73` + `strata-q4-lite 0.1.74.2` + `strata-q4-gguf`)**
+> **General AMD HIP & Vega 20 (`gfx906`) Unified Build — Release `v2.2.1` / Strata `v0.2.27` (`strata 0.1.73` + `strata-inkling 0.1.73` + `strata-q4-lite 0.1.74.2` + `strata-q4-gguf`)**
 > - *Optimization engineering & ISA analysis developed with **Gemini Argon and Neon**.*
 
 ---

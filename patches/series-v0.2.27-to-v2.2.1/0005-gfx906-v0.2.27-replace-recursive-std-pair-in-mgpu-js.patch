@@ -1,0 +1,75 @@
+From d98640c58eb0b5f848e95c3ea4f6fac8bfaa029c Mon Sep 17 00:00:00 2001
+From: Quoc Phu <n.quocphu@gmail.com>
+Date: Sat, 5 Dec 2026 22:07:40 +0700
+Subject: [PATCH 5/7] gfx906(v0.2.27): replace recursive std::pair in
+ mgpu/json_lite.hpp with KeyValue for Clang 23/libstdc++13 & add
+ cudaDevAttrIntegrated/KernelExecTimeout aliases
+
+---
+ .../strata/platform/hip_compat/strata_hip.h   |  6 ++++++
+ engine/src/mgpu/json_lite.hpp                 | 20 ++++++++++++++++++-
+ 2 files changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/engine/include/strata/platform/hip_compat/strata_hip.h b/engine/include/strata/platform/hip_compat/strata_hip.h
+index be7a52e9c..addaf8b25 100644
+--- a/engine/include/strata/platform/hip_compat/strata_hip.h
++++ b/engine/include/strata/platform/hip_compat/strata_hip.h
+@@ -118,6 +118,12 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
+     return e;
+ }
+ #define cudaDeviceGetAttribute strata_device_get_attribute
++#ifndef cudaDevAttrIntegrated
++#define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
++#endif
++#ifndef cudaDevAttrKernelExecTimeout
++#define cudaDevAttrKernelExecTimeout hipDeviceAttributeKernelExecTimeout
++#endif
+ #define cudaDeviceSynchronize hipDeviceSynchronize
+ #define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
+ #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
+diff --git a/engine/src/mgpu/json_lite.hpp b/engine/src/mgpu/json_lite.hpp
+index 29b0b1711..538f4ed4e 100644
+--- a/engine/src/mgpu/json_lite.hpp
++++ b/engine/src/mgpu/json_lite.hpp
+@@ -39,19 +39,37 @@ inline std::string num(double v) {
+ }
+ inline std::string u64(uint64_t v) { return std::to_string((unsigned long long) v); }
+ 
++struct KeyValue;
+ struct Value {
+     enum Type { Null, Bool, Number, String, Array, Object } type = Null;
+     bool b = false;
+     double n = 0.0;
+     std::string s;
+     std::vector<Value> a;
+-    std::vector<std::pair<std::string, Value>> o;
++    std::vector<KeyValue> o;
++    Value() = default;
++    ~Value();
++    Value(const Value&);
++    Value(Value&&) noexcept;
++    Value& operator=(const Value&);
++    Value& operator=(Value&&) noexcept;
+ 
+     const Value* get(const std::string& key) const;
+     double num_or(const std::string& key, double d) const { const Value* v = get(key); return v && v->type == Number ? v->n : d; }
+     bool bool_or(const std::string& key, bool d) const { const Value* v = get(key); return v && v->type == Bool ? v->b : d; }
+     std::string str_or(const std::string& key, const std::string& d) const { const Value* v = get(key); return v && v->type == String ? v->s : d; }
+ };
++struct KeyValue {
++    std::string first;
++    Value second;
++    KeyValue() = default;
++    KeyValue(std::string f, Value v) : first(std::move(f)), second(std::move(v)) {}
++};
++inline Value::~Value() = default;
++inline Value::Value(const Value&) = default;
++inline Value::Value(Value&&) noexcept = default;
++inline Value& Value::operator=(const Value&) = default;
++inline Value& Value::operator=(Value&&) noexcept = default;
+ inline const Value* Value::get(const std::string& key) const {
+         if (type != Object) return nullptr;
+         for (const auto& kv : o) if (kv.first == key) return &kv.second;
+-- 
+2.43.0
+
