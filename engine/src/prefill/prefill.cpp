@@ -5367,13 +5367,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                            m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
                     }
                 }
-                const bool h16_skip = m.f16_io && hc_mix_h16() && !gr_unfused();
+                const bool h16_skip = m.f16_io && hc_mix_h16() && !gr_unfused() && !m.lo16_lo;
+                bool did_h16 = false;
                 if (!upmixed) {
                     m.gemm.set_f16_no_widen(h16_skip);
                     if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) {
                         m.gemm.set_f16_no_widen(false);
                         return false;
                     }
+                    did_h16 = h16_skip && m.gemm.f16_no_widen_hit();
                     m.gemm.set_f16_no_widen(false);
                 }
                 pt.mark(kPfHcInj, cs);
@@ -5382,7 +5384,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (upmixed) {
                 } else if (gr_unfused()) {
                     gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
-                } else if (h16_skip) {
+                } else if (did_h16) {
                     gr_mix_r_h16(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
                                  m.mixed_bf_lo);
                 } else {

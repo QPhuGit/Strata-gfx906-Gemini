@@ -191,6 +191,18 @@ void bf16_to_f16_rows_scaled_gfx906(const uint16_t* __restrict__ s, __half* __re
     }
 }
 
+__global__ void unscale_f16_packed_gfx906(float* __restrict__ Y, int64_t n, int64_t ldy) {
+    if (!g_any_row_shifted) return;
+    __half* h = reinterpret_cast<__half*>(Y + (int64_t) blockIdx.x * ldy);
+    for (int64_t c = threadIdx.x; c < n; c += blockDim.x) {
+        const int shift = (c < 65536) ? (int) g_w_row_shift[c] : 0;
+        if (shift != 0) {
+            const float raw = __half2float(h[c]);
+            h[c] = __float2half_rn(strata::kernels::gfx906::scale_pow2_f32(raw, -shift));
+        }
+    }
+}
+
 __global__ void widen_rows_f16_unscale_gfx906(float* __restrict__ Y, int64_t n, int64_t ldy, int count_nonfinite) {
     float* y = Y + (int64_t) blockIdx.x * ldy;
     const __half* h = reinterpret_cast<const __half*>(y);
@@ -1278,12 +1290,23 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
             bf16_to_f16_rows_scaled_gfx906<<<(unsigned) n, 256, 0, (cudaStream_t) stream_>>>(W + r0 * K, (__half*) scratch_, n, K);
             const float one = 1.0f, zero = 0.0f;
-            ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) T, (int) K, &one, scratch_,
-                            CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &zero, Y + r0, CUDA_R_16F, (int) (2 * ldy),
-                            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-               "cublasGemmEx f16 out scaled");
-            static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
-            widen_rows_f16_unscale_gfx906<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y + r0, n, ldy, dbg_nan ? 1 : 0);
+            bool done_g906 = false;
+#if defined(STRATA_ROCBLAS_AVAILABLE)
+            done_g906 = try_rocblas_f16o(rocblas_state_, X, scratch_, Y + r0, T, n, K, ldy);
+#endif
+            if (!done_g906) {
+                ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) T, (int) K, &one, scratch_,
+                                CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &zero, Y + r0, CUDA_R_16F, (int) (2 * ldy),
+                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                   "cublasGemmEx f16 out scaled");
+            }
+            if (f16_no_widen_ && r0 == 0 && n == N) {
+                unscale_f16_packed_gfx906<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y, n, ldy);
+                f16_no_widen_hit_ = true;
+            } else {
+                static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
+                widen_rows_f16_unscale_gfx906<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y + r0, n, ldy, dbg_nan ? 1 : 0);
+            }
 #else
             bf16_to_f16_rows<<<1024, 256, 0, (cudaStream_t) stream_>>>(W + r0 * K, (__half*) scratch_, n * K);
             f16_inplace(X, scratch_, Y + r0, T, n, K, ldy);
@@ -1582,7 +1605,7 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
            "cublasGemmEx f16 out");
     }
-    if (f16_no_widen_) return;
+    if (f16_no_widen_) { f16_no_widen_hit_ = true; return; }
     static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
     widen_rows_f16<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y, N, ldy, dbg_nan ? 1 : 0);
     if (dbg_nan) {   // debug only: a sync per GEMM
