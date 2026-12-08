@@ -158,7 +158,7 @@ DOCKER_BUILDKIT=1 docker build \
   --build-arg STRATA_COMMIT="$(git rev-parse HEAD)" \
   --build-arg STRATA_VERSION="2.2.1-strata0.2.27-rocm7.14" \
   --build-arg STRATA_PORTABLE=ON \
-  -t qphu/strata-gfx906-gemini:v0.2.27-rocm7.14 \
+  -t qphu/strata-gfx906-gemini:2.2.1 \
   .
 ```
 *(When changing `ROCM_IMAGE` to a different `rocBLAS` version, start with `-e STRATA_AUTO_TUNE_ROCBLAS=1` so `tune_rocblas` calibrates for the new library.)*
@@ -184,20 +184,18 @@ All tags for a release point to the same OCI digest (`~2.39 GB` unpacked / `~481
 | Tag Pattern | Type | Policy & When to Bump | Example (`v2.2.1` / `v0.2.27`) |
 | --- | --- | --- | --- |
 | `MAJOR.MINOR.PATCH` | Immutable | Pin for reproducible deployments. Bump `PATCH` for Docker/packaging or kernel fixes on the same upstream Strata version. | `2.2.1` |
-| `MAJOR.MINOR.PATCH-strata<UP>-rocm<VER>` | Immutable | Full provenance combining fork SemVer, upstream Strata version, and ROCm runtime version. | `2.2.1-strata0.2.27-rocm7.14` |
 | `MAJOR.MINOR` | Floating | Tracks the latest `PATCH` fix in the same minor series. Bump `MINOR` when rebasing to a newer upstream Strata release or adding major optimizations/engines. | `2.2` |
 | `MAJOR` | Floating | Tracks the latest compatible `2.x.x` release. Bump `MAJOR` for breaking changes (e.g., ROCm major upgrade or volume/entrypoint changes). | `2` |
-| `v<UP>-rocm<VER>` | Floating | Convenience alias tracking the latest verified build for that upstream Strata + ROCm pairing. | `v0.2.27-rocm7.14` |
 | `latest` | Floating | Always points to the newest verified stable release. | `latest` |
 
 ### 3.2 Automated Release Script (`tools/docker/gfx906/release.sh`)
 
-Build, run all 5 MI50 GPU smoke tests (`strata-device`, `strata`, `tune_rocblas`, `strata-inkling --selfcheck`, `strata-q4-lite`/`strata-q4-gguf`/`strata-topo`), tag all 6 SemVer aliases, and push to Docker Hub:
+Build, run all 5 MI50 GPU smoke tests (`strata-device`, `strata`, `tune_rocblas`, `strata-inkling --selfcheck`, `strata-q4-lite`/`strata-q4-gguf`/`strata-topo`), tag all 4 SemVer aliases, and push to Docker Hub:
 ```bash
 # Dry-run locally (build + GPU smoke-tests + local tags, no push):
 tools/docker/gfx906/release.sh 2.2.1 --upstream 0.2.27 --rocm 7.14 --no-push
 
-# Official release to Docker Hub (2.2.1, 2.2, 2, 2.2.1-strata0.2.27-rocm7.14, v0.2.27-rocm7.14, latest):
+# Official release to Docker Hub (2.2.1, 2.2, 2, 2.2.1-strata0.2.27-rocm7.14, 2.2.1, latest):
 tools/docker/gfx906/release.sh 2.2.1 --upstream 0.2.27 --rocm 7.14
 ```
 
@@ -209,10 +207,10 @@ docker tag "${IMG}:latest" "${IMG}:2.2.1"
 docker tag "${IMG}:latest" "${IMG}:2.2"
 docker tag "${IMG}:latest" "${IMG}:2"
 docker tag "${IMG}:latest" "${IMG}:2.2.1-strata0.2.27-rocm7.14"
-docker tag "${IMG}:latest" "${IMG}:v0.2.27-rocm7.14"
+docker tag "${IMG}:latest" "${IMG}:2.2.1"
 
 docker login
-for tag in 2.2.1 2.2 2 2.2.1-strata0.2.27-rocm7.14 v0.2.27-rocm7.14 latest; do
+for tag in 2.2.1 2.2 2 2.2.1-strata0.2.27-rocm7.14 2.2.1 latest; do
   docker push "${IMG}:${tag}"
 done
 ```

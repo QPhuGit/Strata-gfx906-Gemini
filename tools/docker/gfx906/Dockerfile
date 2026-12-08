@@ -159,7 +159,7 @@ RUN set -e; \
 # ---- Stage 2: ultra-slim Ubuntu 24.04 runtime
 FROM ubuntu:24.04
 ARG STRATA_COMMIT=
-ARG STRATA_VERSION=v2.2.1-strata0.2.27-rocm7.14
+ARG STRATA_VERSION=v2.2.1
 ARG ROCM_IMAGE=docker.io/mixa3607/rocm-gfx906:7.14-complete
 ENV DEBIAN_FRONTEND=noninteractive ROCM_PATH=/opt/rocm
 
