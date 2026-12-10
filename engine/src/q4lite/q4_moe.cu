@@ -71,7 +71,17 @@ __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(kFull, v, o);
     return v;
 }
+#if defined(__gfx906__)
+__device__ __forceinline__ uint32_t ld16(const uint8_t* p) {
+    return *reinterpret_cast<const uint16_t __attribute__((address_space(1)))*>(reinterpret_cast<uintptr_t>(p));
+}
+__device__ __forceinline__ uint8_t ld8g(const uint8_t* p) {
+    return *reinterpret_cast<const uint8_t __attribute__((address_space(1)))*>(reinterpret_cast<uintptr_t>(p));
+}
+#else
 __device__ __forceinline__ uint32_t ld16(const uint8_t* p) { return *reinterpret_cast<const uint16_t*>(p); }
+__device__ __forceinline__ uint8_t ld8g(const uint8_t* p) { return *p; }
+#endif
 __device__ __forceinline__ uint32_t swar_sub4(uint32_t x, uint32_t y) {   // per-byte x - y modulo 256
     return ((x | 0x80808080u) - (y & 0x7F7F7F7Fu)) ^ ((x ^ ~y) & 0x80808080u);
 }
@@ -142,7 +152,7 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
     } else if constexpr (C == 1) {
         const uint8_t* pl = blk + 6;
         const int p = 8 * lane, k0 = p / 5, o = p - 5 * k0;   // weights p .. p+7 sit in payload bytes k0 .. k0+2, starting at trit o of byte k0
-        const int b0 = pl[k0], b1 = pl[k0 + 1], b2 = pl[k0 + 2];
+        const int b0 = ld8g(pl + k0), b1 = ld8g(pl + k0 + 1), b2 = ld8g(pl + k0 + 2);
         const uint64_t u0 = static_cast<uint64_t>(tab[2 * b0]) | (static_cast<uint64_t>(tab[2 * b0 + 1]) << 32);
         const uint64_t u1 = static_cast<uint64_t>(tab[2 * b1]) | (static_cast<uint64_t>(tab[2 * b1 + 1]) << 32);
         const uint64_t u2 = static_cast<uint64_t>(tab[2 * b2]) | (static_cast<uint64_t>(tab[2 * b2 + 1]) << 32);
@@ -171,7 +181,7 @@ __device__ __forceinline__ float qval(uint32_t wp, int j) {
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- the row dot
 // rowp[r]: the first superblock of RB rows; act[t]: the activation row of token t (float [K] or Q8Blk [K/64]); only the first ntok tokens are used.  acc[r][t] gets the butterfly-summed row dots.
-template <int C, bool Q8, int RB, int NT>
+template <int C, bool Q8, int RB, int NT, bool GlobalAct = false>
 __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int nsb, const void* const (&act)[NT], int ntok, int lane, const uint32_t* tab, float (&acc)[RB][NT]) {
     constexpr int SB = sb_bytes(C);
     const int g = lane >> 3, idx0 = lane * 8;
@@ -187,7 +197,7 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
         for (int r = 0; r < RB; ++r) {
             const uint8_t* blk = rowp[r] + static_cast<size_t>(sb) * SB;
             const float D = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk))));
-            eff[r] = D * div255(blk[2 + g]);
+            eff[r] = D * div255(ld8g(blk + 2 + g));
             unpack8<C>(blk, lane, tab, w0[r], w1[r]);
         }
         if constexpr (!Q8) {
@@ -199,8 +209,21 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 if (t < ntok) {
+#if defined(__gfx906__)
+                    float4 xa, xb;
+                    if constexpr (GlobalAct) {
+                        const float4 __attribute__((address_space(1)))* xp =
+                            reinterpret_cast<const float4 __attribute__((address_space(1)))*>(
+                                reinterpret_cast<uintptr_t>(static_cast<const float*>(act[t]) + sb * 256 + idx0));
+                        xa = xp[0]; xb = xp[1];
+                    } else {
+                        const float4* xp = reinterpret_cast<const float4*>(static_cast<const float*>(act[t]) + sb * 256 + idx0);
+                        xa = xp[0]; xb = xp[1];
+                    }
+#else
                     const float4* xp = reinterpret_cast<const float4*>(static_cast<const float*>(act[t]) + sb * 256 + idx0);
                     const float4 xa = xp[0], xb = xp[1];
+#endif
                     const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
 #pragma unroll
                     for (int r = 0; r < RB; ++r) {
@@ -215,16 +238,36 @@ __device__ __forceinline__ void row_dot(const uint8_t* const (&rowp)[RB], int ns
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 if (t < ntok) {
+#if defined(__gfx906__)
+                    int x0, x1;
+                    float xbd, xbs;
+                    if constexpr (GlobalAct) {
+                        const Q8Blk __attribute__((address_space(1)))* xbp =
+                            reinterpret_cast<const Q8Blk __attribute__((address_space(1)))*>(
+                                reinterpret_cast<uintptr_t>(static_cast<const Q8Blk*>(act[t]) + sb * 4 + g));
+                        const int __attribute__((address_space(1)))* qp =
+                            reinterpret_cast<const int __attribute__((address_space(1)))*>(
+                                reinterpret_cast<uintptr_t>(xbp->qs + (lane & 7) * 8));
+                        x0 = qp[0]; x1 = qp[1]; xbd = xbp->d; xbs = xbp->s;
+                    } else {
+                        const Q8Blk& xb = static_cast<const Q8Blk*>(act[t])[sb * 4 + g];
+                        x0 = *reinterpret_cast<const int*>(xb.qs + (lane & 7) * 8);
+                        x1 = *reinterpret_cast<const int*>(xb.qs + (lane & 7) * 8 + 4);
+                        xbd = xb.d; xbs = xb.s;
+                    }
+#else
                     const Q8Blk& xb = static_cast<const Q8Blk*>(act[t])[sb * 4 + g];
                     const int x0 = *reinterpret_cast<const int*>(xb.qs + (lane & 7) * 8), x1 = *reinterpret_cast<const int*>(xb.qs + (lane & 7) * 8 + 4);
+                    const float xbd = xb.d, xbs = xb.s;
+#endif
 #pragma unroll
                     for (int r = 0; r < RB; ++r) {
                         int isum = q4_dp4a(static_cast<int>(w0[r]), x0, 0);
                         isum = q4_dp4a(static_cast<int>(w1[r]), x1, isum);
                         if constexpr (code_signed(C)) {
-                            acc[r][t] = fmaf(eff[r] * xb.d, static_cast<float>(isum), acc[r][t]);
+                            acc[r][t] = fmaf(eff[r] * xbd, static_cast<float>(isum), acc[r][t]);
                         } else {
-                            const float tt = fmaf(xb.d, static_cast<float>(isum), -((sk_half(C) * 0.125f) * xb.s));
+                            const float tt = fmaf(xbd, static_cast<float>(isum), -((sk_half(C) * 0.125f) * xbs));
                             acc[r][t] = fmaf(eff[r], tt, acc[r][t]);
                         }
                     }
@@ -264,7 +307,7 @@ __global__ void __launch_bounds__(128) k_gemv(const uint8_t* __restrict__ sec4, 
         for (int r = 0; r < kRB; ++r) rp[r] = wbase + static_cast<size_t>(min(row0 + r, rows - 1)) * nsb * sb_bytes(C);
         float acc[kRB][1];
         const void* ap[1] = {a};
-        row_dot<C, Q8, kRB, 1>(rp, nsb, ap, 1, lane, s_tab, acc);
+        row_dot<C, Q8, kRB, 1, true>(rp, nsb, ap, 1, lane, s_tab, acc);
         if (lane == 0) {
 #pragma unroll
             for (int r = 0; r < kRB; ++r)
@@ -483,7 +526,7 @@ __global__ void __launch_bounds__(128) k_grouped(const uint8_t* __restrict__ sec
 #pragma unroll
         for (int r = 0; r < kGRB; ++r) rp[r] = wbase + static_cast<size_t>(min(row0 + r, rows - 1)) * nsb * sb_bytes(C);
         float acc[kGRB][kGNT];
-        row_dot<C, Q8, kGRB, kGNT>(rp, nsb, ap, cnt, lane, s_tab, acc);
+        row_dot<C, Q8, kGRB, kGNT, true>(rp, nsb, ap, cnt, lane, s_tab, acc);
         if (lane == 0) {
 #pragma unroll
             for (int r = 0; r < kGRB; ++r)

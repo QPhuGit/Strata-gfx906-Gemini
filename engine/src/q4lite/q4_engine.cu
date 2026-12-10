@@ -459,6 +459,8 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
             } else {
                 ling32::gpu::g_w2_pack = 0;
             }
+        } else {
+            opt.moe_tc = 0;
         }
     }
 #endif
@@ -515,7 +517,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         I.layer_gu_mask[il] = gm;
         I.layer_dn_mask[il] = dm;
     }
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     // HIP graphs cost more than they save on RDNA (R9700, Compact: 46 tok/s with, 68 without): off unless STRATA_Q4_GRAPH=1 (or STRATA_HALO_Q4=1 on Strix Halo, where one-stream graphs are on)
     if (const char* eg = std::getenv("STRATA_Q4_GRAPH")) I.graphs = eg[0] == '1';
     else I.graphs = I.halo != 0 && halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true);

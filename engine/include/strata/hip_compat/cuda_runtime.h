@@ -176,3 +176,18 @@ inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
 #define cudaMemcpyFromSymbol(dst, symbol, ...) hipMemcpyFromSymbol(dst, HIP_SYMBOL(symbol), __VA_ARGS__)
 
 #include "intrinsics.hpp"
+
+#if defined(__HIPCC__) && !defined(STRATA_FENCE_FUNCS_DEFINED)
+#define STRATA_FENCE_FUNCS_DEFINED 1
+static __device__ __forceinline__ void strata_fence_release() { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent"); }
+static __device__ __forceinline__ void strata_fence_acquire() { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); }
+static __device__ __forceinline__ void strata_fence_system_release() { __builtin_amdgcn_fence(__ATOMIC_RELEASE, ""); }
+#endif
+
+// v0.2.29 CUDA->HIP 2D memory aliases:
+#ifndef cudaMemset2DAsync
+#define cudaMemset2DAsync hipMemset2DAsync
+#endif
+#ifndef cudaMemset2D
+#define cudaMemset2D hipMemset2D
+#endif

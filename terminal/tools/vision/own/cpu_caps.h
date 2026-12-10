@@ -4,6 +4,9 @@
 // the fp16 helpers), written here because f-own-3v is not based on f-own-2a; when the branches meet the file is deleted and the includes point at
 // include/strata/quant/.
 #pragma once
+#if defined(__x86_64__) && !defined(_MSC_VER)
+#include <cpuid.h>
+#endif
 
 #include <cstdint>
 #include <cstdlib>
@@ -55,7 +58,7 @@ inline Caps probe() {
     c.avx = __builtin_cpu_supports("avx");      // libgcc tests the OS ymm state for it
     c.avx2 = __builtin_cpu_supports("avx2");
     c.fma = __builtin_cpu_supports("fma");
-    c.f16c = __builtin_cpu_supports("f16c");
+    { unsigned int a_ = 0, b_ = 0, c_ = 0, d_ = 0; c.f16c = __get_cpuid(1, &a_, &b_, &c_, &d_) && ((c_ & (1u << 29)) != 0u); }
     c.avx512 = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") && __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl");
     return c;
 }

@@ -67,20 +67,26 @@ struct Sk {
 // 8 consecutive weights idx0..idx0+7 (idx0 % 8 == 0) of a superblock payload as two words of 4 q bytes (q unsigned for S4/5/6, int8 for S8)
 template <int CODE>
 __device__ __forceinline__ void load_w8(const uint8_t* pl, int idx0, uint32_t w[2]) {
+#if defined(__gfx906__)
+    const uint8_t __attribute__((address_space(1)))* pg =
+        reinterpret_cast<const uint8_t __attribute__((address_space(1)))*>(reinterpret_cast<uintptr_t>(pl));
+#else
+    const uint8_t* pg = pl;
+#endif
     if (CODE == 8) {
-        uint32_t a = pl[idx0] | (pl[idx0 + 1] << 8) | (pl[idx0 + 2] << 16) | (static_cast<uint32_t>(pl[idx0 + 3]) << 24);
-        uint32_t b = pl[idx0 + 4] | (pl[idx0 + 5] << 8) | (pl[idx0 + 6] << 16) | (static_cast<uint32_t>(pl[idx0 + 7]) << 24);
+        uint32_t a = pg[idx0] | (pg[idx0 + 1] << 8) | (pg[idx0 + 2] << 16) | (static_cast<uint32_t>(pg[idx0 + 3]) << 24);
+        uint32_t b = pg[idx0 + 4] | (pg[idx0 + 5] << 8) | (pg[idx0 + 6] << 16) | (static_cast<uint32_t>(pg[idx0 + 7]) << 24);
         w[0] = a;
         w[1] = b;
         return;
     }
-    if (CODE == 2 || CODE == 3) {   // 2-bit planes: byte b holds the weights 4b .. 4b + 3 (low bits first); S3_K adds one bit plane at pl[64 + idx0 / 8] (bit k = weight idx0 + k)
+    if (CODE == 2 || CODE == 3) {   // 2-bit planes: byte b holds the weights 4b .. 4b + 3 (low bits first); S3_K adds one bit plane at pg[64 + idx0 / 8] (bit k = weight idx0 + k)
         const int nb2 = idx0 >> 2;
-        const uint32_t c0 = pl[nb2], c1 = pl[nb2 + 1];
+        const uint32_t c0 = pg[nb2], c1 = pg[nb2 + 1];
         uint32_t a = (c0 & 3u) | (((c0 >> 2) & 3u) << 8) | (((c0 >> 4) & 3u) << 16) | (((c0 >> 6) & 3u) << 24);
         uint32_t b = (c1 & 3u) | (((c1 >> 2) & 3u) << 8) | (((c1 >> 4) & 3u) << 16) | (((c1 >> 6) & 3u) << 24);
         if (CODE == 3) {
-            const uint32_t hb = pl[64 + (idx0 >> 3)];
+            const uint32_t hb = pg[64 + (idx0 >> 3)];
             a |= ((hb & 1u) << 2) | (((hb >> 1) & 1u) << 10) | (((hb >> 2) & 1u) << 18) | (((hb >> 3) & 1u) << 26);
             b |= (((hb >> 4) & 1u) << 2) | (((hb >> 5) & 1u) << 10) | (((hb >> 6) & 1u) << 18) | (((hb >> 7) & 1u) << 26);
         }
@@ -89,15 +95,15 @@ __device__ __forceinline__ void load_w8(const uint8_t* pl, int idx0, uint32_t w[
         return;
     }
     const int nb = idx0 >> 1;
-    const uint32_t b0 = pl[nb], b1 = pl[nb + 1], b2 = pl[nb + 2], b3 = pl[nb + 3];
+    const uint32_t b0 = pg[nb], b1 = pg[nb + 1], b2 = pg[nb + 2], b3 = pg[nb + 3];
     uint32_t a = (b0 & 0xFu) | ((b0 >> 4) << 8) | ((b1 & 0xFu) << 16) | ((b1 >> 4) << 24);
     uint32_t b = (b2 & 0xFu) | ((b2 >> 4) << 8) | ((b3 & 0xFu) << 16) | ((b3 >> 4) << 24);
     if (CODE == 5) {
-        const uint32_t hb = pl[128 + (idx0 >> 3)];
+        const uint32_t hb = pg[128 + (idx0 >> 3)];
         a |= ((hb & 1u) << 4) | (((hb >> 1) & 1u) << 12) | (((hb >> 2) & 1u) << 20) | (((hb >> 3) & 1u) << 28);
         b |= (((hb >> 4) & 1u) << 4) | (((hb >> 5) & 1u) << 12) | (((hb >> 6) & 1u) << 20) | (((hb >> 7) & 1u) << 28);
     } else if (CODE == 6) {
-        const uint32_t h0 = pl[128 + (idx0 >> 2)], h1 = pl[128 + (idx0 >> 2) + 1];
+        const uint32_t h0 = pg[128 + (idx0 >> 2)], h1 = pg[128 + (idx0 >> 2) + 1];
         a |= ((h0 & 3u) << 4) | (((h0 >> 2) & 3u) << 12) | (((h0 >> 4) & 3u) << 20) | (((h0 >> 6) & 3u) << 28);
         b |= ((h1 & 3u) << 4) | (((h1 >> 2) & 3u) << 12) | (((h1 >> 4) & 3u) << 20) | (((h1 >> 6) & 3u) << 28);
     }

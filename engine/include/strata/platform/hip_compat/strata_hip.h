@@ -26,6 +26,30 @@
 // ---- runtime: types and constants ------------------------------------------------------------------------
 #define cudaError_t hipError_t
 #define cudaSuccess hipSuccess
+#ifndef cudaErrorInvalidValue
+#define cudaErrorInvalidValue hipErrorInvalidValue
+#endif
+#ifndef cudaErrorInvalidDevice
+#define cudaErrorInvalidDevice hipErrorInvalidDevice
+#endif
+#ifndef cudaErrorNotSupported
+#define cudaErrorNotSupported hipErrorNotSupported
+#endif
+#ifndef cudaErrorInvalidConfiguration
+#define cudaErrorInvalidConfiguration hipErrorInvalidConfiguration
+#endif
+#ifndef cudaErrorInvalidDevicePointer
+#define cudaErrorInvalidDevicePointer hipErrorInvalidDevicePointer
+#endif
+#ifndef cudaErrorPeerAccessNotEnabled
+#define cudaErrorPeerAccessNotEnabled hipErrorPeerAccessNotEnabled
+#endif
+#ifndef cudaErrorHostMemoryAlreadyRegistered
+#define cudaErrorHostMemoryAlreadyRegistered hipErrorHostMemoryAlreadyRegistered
+#endif
+#ifndef cudaErrorHostMemoryNotRegistered
+#define cudaErrorHostMemoryNotRegistered hipErrorHostMemoryNotRegistered
+#endif
 #define cudaErrorNotReady hipErrorNotReady
 #define cudaErrorMemoryAllocation hipErrorOutOfMemory
 #define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
@@ -94,6 +118,12 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
     return e;
 }
 #define cudaDeviceGetAttribute strata_device_get_attribute
+#ifndef cudaDevAttrIntegrated
+#define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
+#endif
+#ifndef cudaDevAttrKernelExecTimeout
+#define cudaDevAttrKernelExecTimeout hipDeviceAttributeKernelExecTimeout
+#endif
 #define cudaDeviceSynchronize hipDeviceSynchronize
 #define cudaDeviceCanAccessPeer hipDeviceCanAccessPeer
 #define cudaDeviceEnablePeerAccess hipDeviceEnablePeerAccess
@@ -199,14 +229,56 @@ inline hipError_t cudaInitDevice(int device, unsigned int device_flags, unsigned
 #define __shfl_sync(mask, var, lane, ...) __shfl(var, lane, STRATA_SHFL_W(__VA_ARGS__))
 #define __shfl_up_sync(mask, var, delta, ...) __shfl_up(var, delta, STRATA_SHFL_W(__VA_ARGS__))
 #define __shfl_down_sync(mask, var, delta, ...) __shfl_down(var, delta, STRATA_SHFL_W(__VA_ARGS__))
-#define __shfl_xor_sync(mask, var, lanemask, ...) __shfl_xor(var, lanemask, STRATA_SHFL_W(__VA_ARGS__))
 // STRATA_SHFL_W() -> 32, STRATA_SHFL_W(w) -> w
 #define STRATA_SHFL_W(...) STRATA_SHFL_W_I(dummy, ##__VA_ARGS__, STRATA_SHFL_W_GIVEN, STRATA_SHFL_W_DEFAULT)(__VA_ARGS__)
 #define STRATA_SHFL_W_I(d, a, b, ...) b
 #define STRATA_SHFL_W_GIVEN(w) (w)
 #define STRATA_SHFL_W_DEFAULT(...) 32
-#define __all_sync(mask, pred) __all(pred)
-#define __any_sync(mask, pred) __any(pred)
+// STRATA_SHFL_W64() -> 64 (HIP's own __shfl_xor default, warpSize), STRATA_SHFL_W64(w) -> w
+#define STRATA_SHFL_W64(...) STRATA_SHFL_W_I(dummy, ##__VA_ARGS__, STRATA_SHFL_W_GIVEN, STRATA_SHFL_W64_DEFAULT)(__VA_ARGS__)
+#define STRATA_SHFL_W64_DEFAULT(...) 64
+
+// Exact xor shuffles without LDS round trips (STRATA_GFX906_DPP_SHFL, default 1; =0 restores ds_bpermute).
+#ifndef STRATA_GFX906_DPP_SHFL
+#define STRATA_GFX906_DPP_SHFL 1
+#endif
+template <int CTRL>
+static __device__ __forceinline__ int strata_dpp_i32(int v) {
+    return __builtin_amdgcn_update_dpp(0, v, CTRL, 0xf, 0xf, false);
+}
+static __device__ __forceinline__ int strata_xor_i32(int v, int m) {
+    if (m == 1) return strata_dpp_i32<0xb1>(v);
+    if (m == 2) return strata_dpp_i32<0x4e>(v);
+    if (m == 4) {
+        const int dn = strata_dpp_i32<0x124>(v);
+        const int up = strata_dpp_i32<0x12c>(v);
+        return (__lane_id() & 4u) ? dn : up;
+    }
+    if (m == 8) return strata_dpp_i32<0x128>(v);
+    return __builtin_amdgcn_ds_swizzle(v, 0x1f | (16 << 10));
+}
+template <typename T>
+static __device__ __forceinline__ T strata_shfl_xor(T var, int m, int w) {
+#if STRATA_GFX906_DPP_SHFL
+    if (__builtin_constant_p(m) && __builtin_constant_p(w) &&
+        (m == 1 || m == 2 || m == 4 || m == 8 || m == 16) && m < w && w <= 64 && (w & (w - 1)) == 0) {
+        if constexpr (sizeof(T) == 4 && __is_trivially_copyable(T)) {
+            return __builtin_bit_cast(T, strata_xor_i32(__builtin_bit_cast(int, var), m));
+        } else if constexpr (sizeof(T) == 8 && __is_trivially_copyable(T)) {
+            struct P { int lo, hi; };
+            P p = __builtin_bit_cast(P, var);
+            p.lo = strata_xor_i32(p.lo, m);
+            p.hi = strata_xor_i32(p.hi, m);
+            return __builtin_bit_cast(T, p);
+        }
+    }
+#endif
+    return (__shfl_xor)(var, m, w);
+}
+#define __shfl_xor_sync(mask, var, lanemask, ...) strata_shfl_xor(var, lanemask, STRATA_SHFL_W(__VA_ARGS__))
+#if STRATA_GFX906_DPP_SHFL
+#define __shfl_xor(var, lanemask, ...) strata_shfl_xor(var, lanemask, STRATA_SHFL_W64(__VA_ARGS__))
+#endif
 
 static __device__ __forceinline__ unsigned int strata_ballot32(int pred) {
     const unsigned long long b = __ballot(pred);
@@ -214,6 +286,14 @@ static __device__ __forceinline__ unsigned int strata_ballot32(int pred) {
 }
 #define __ballot_sync(mask, pred) strata_ballot32(pred)
 #define __activemask() ((unsigned int) (__ballot(1) >> (__lane_id() & 32u)))
+// 32-lane logical warp votes on wave64 (HIP's __any / __all vote over all 64 lanes)
+#define __any_sync(mask, pred) ((int) (strata_ballot32(pred) != 0u))
+#define __all_sync(mask, pred) ((int) (strata_ballot32(pred) == __activemask()))
+
+// One-sided fences (avoid CU L1 invalidation on pure release stores)
+static __device__ __forceinline__ void strata_fence_release() { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent"); }
+static __device__ __forceinline__ void strata_fence_acquire() { __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent"); }
+static __device__ __forceinline__ void strata_fence_system_release() { __builtin_amdgcn_fence(__ATOMIC_RELEASE, ""); }
 
 static __device__ __forceinline__ void strata_syncwarp() {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
@@ -233,18 +313,23 @@ static __device__ __forceinline__ void strata_nanosleep(unsigned int ns) {
 
 // __dp4a(a, b, c): signed 8-bit dot product plus accumulator; gfx906 has v_dot4_i32_i8.
 static __device__ __forceinline__ int strata_dp4a(int a, int b, int c) {
-#if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || defined(__GFX11__) || defined(__GFX12__)
-    return __builtin_amdgcn_sdot4(a, b, c, false);
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__)) && __has_builtin(__builtin_amdgcn_sdot4)
+    return __builtin_amdgcn_sdot4(a, b, c, false); // Phát sinh trực tiếp lệnh v_dot4_i32_i8
 #else
-    const int8_t* va = reinterpret_cast<const int8_t*>(&a);
-    const int8_t* vb = reinterpret_cast<const int8_t*>(&b);
-    return c + va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2] + va[3] * vb[3];
+    const int8_t* pa = reinterpret_cast<const int8_t*>(&a);
+    const int8_t* pb = reinterpret_cast<const int8_t*>(&b);
+    return c + int(pa[0]) * int(pb[0]) + int(pa[1]) * int(pb[1])
+             + int(pa[2]) * int(pb[2]) + int(pa[3]) * int(pb[3]);
 #endif
 }
 static __device__ __forceinline__ unsigned int strata_dp4a(unsigned int a, unsigned int b, unsigned int c) {
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__)) && __has_builtin(__builtin_amdgcn_udot4)
+    return __builtin_amdgcn_udot4(a, b, c, false); // v_dot4_u32_u8
+#else
     const uint8_t* va = reinterpret_cast<const uint8_t*>(&a);
     const uint8_t* vb = reinterpret_cast<const uint8_t*>(&b);
     return c + va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2] + va[3] * vb[3];
+#endif
 }
 #define __dp4a strata_dp4a
 
@@ -309,3 +394,35 @@ static __device__ __forceinline__ unsigned int strata_byte_perm(unsigned int x, 
 #define __byte_perm(x, y, s) strata_byte_perm((unsigned int) (x), (unsigned int) (y), (unsigned int) (s))
 
 #endif  // device side
+
+// gfx906 v0.2.20 hip_compat additions
+#ifndef cudaDevP2PAttrPerformanceRank
+#define cudaDevP2PAttrPerformanceRank hipDevP2PAttrPerformanceRank
+#endif
+#ifndef cudaDevP2PAttrAccessSupported
+#define cudaDevP2PAttrAccessSupported hipDevP2PAttrAccessSupported
+#endif
+#ifndef cudaDevP2PAttrNativeAtomicSupported
+#define cudaDevP2PAttrNativeAtomicSupported hipDevP2PAttrNativeAtomicSupported
+#endif
+#ifndef cudaDevP2PAttrCudaArrayAccessSupported
+#define cudaDevP2PAttrCudaArrayAccessSupported hipDevP2PAttrHipArrayAccessSupported
+#endif
+#ifndef cudaDeviceGetPCIBusId
+#define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
+#endif
+
+#ifndef cudaDeviceP2PAttr
+#define cudaDeviceP2PAttr hipDeviceP2PAttr
+#endif
+#ifndef cudaDeviceGetP2PAttribute
+#define cudaDeviceGetP2PAttribute hipDeviceGetP2PAttribute
+#endif
+
+// v0.2.29 CUDA->HIP 2D memory aliases:
+#ifndef cudaMemset2DAsync
+#define cudaMemset2DAsync hipMemset2DAsync
+#endif
+#ifndef cudaMemset2D
+#define cudaMemset2D hipMemset2D
+#endif

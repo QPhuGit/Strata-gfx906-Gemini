@@ -1,0 +1,58 @@
+services:
+  strata-qwen:
+    image: qphu/strata-gfx906-gemini:latest
+    container_name: strata-qwen-gfx906
+    restart: unless-stopped
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    ipc: host
+    security_opt:
+      - seccomp=unconfined
+    ulimits:
+      memlock: -1
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      - STRATA_ROUTE_TAIL_SKIP=0
+      - STRATA_MULTI_BLOCK_ARGMAX=1
+      - STRATA_GR_UP_OCC=1
+      - STRATA_MMVQ_XLDS=4
+      - STRATA_MMVQ_Q6X4=1
+      - STRATA_HIP_PROMPT_F16=1
+      - STRATA_HC_MIX_H16=1
+      - STRATA_ROCBLAS_TUNING=/tuning
+      - STRATA_AUTO_TUNE_ROCBLAS=defaults
+    volumes:
+      - ./models:/models:ro
+      - ./data:/data:ro
+      - ./config:/config:ro
+      - ./tuning:/tuning
+      - ./cache:/cache
+    command: ["--engine", "strata", "--config", "/config/active.json", "--host", "0.0.0.0", "--port", "8080"]
+
+  strata-inkling:
+    image: qphu/strata-gfx906-gemini:latest
+    container_name: strata-inkling-gfx906
+    profiles: ["inkling"]
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - video
+      - render
+    ipc: host
+    security_opt:
+      - seccomp=unconfined
+    ulimits:
+      memlock: -1
+    environment:
+      - STRATA_ROCBLAS_TUNING=/opt/strata/tuning-defaults/gfx906-inkling-hss-5.5.0.txt
+    volumes:
+      - ./models:/models:ro
+      - ./tuning:/tuning
+    entrypoint: ["/usr/bin/tini", "--", "/usr/local/bin/strata-inkling"]
+    command: ["--selfcheck", "--native", "/models/strata/Inkling-2-Mini-SQ-20.strata"]

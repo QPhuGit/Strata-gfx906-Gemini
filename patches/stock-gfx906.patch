@@ -1,0 +1,62 @@
+diff --git a/engine/include/strata/kernels/kv_fp8.hpp b/engine/include/strata/kernels/kv_fp8.hpp
+index 4a5c8447d..078e39286 100644
+--- a/engine/include/strata/kernels/kv_fp8.hpp
++++ b/engine/include/strata/kernels/kv_fp8.hpp
+@@ -12,6 +12,10 @@
+ // text they were: the macros below are empty / false there.  The format is a process-wide switch (the engine runs one KV
+ // format): kv_fp8_enabled() is what `QsaAttnPools::fp8` takes at construction and what the INT8 append / gather launchers read.
+ #pragma once
++#include <cstdint>
++#if defined(__HIPCC__) && !defined(__forceinline__)
++#define __forceinline__ inline __attribute__((always_inline))
++#endif
+ 
+ #include <cstdint>
+ #include <cstring>
+diff --git a/engine/include/strata/platform/hip_compat/strata_hip.h b/engine/include/strata/platform/hip_compat/strata_hip.h
+index ee9b22599..526821202 100644
+--- a/engine/include/strata/platform/hip_compat/strata_hip.h
++++ b/engine/include/strata/platform/hip_compat/strata_hip.h
+@@ -26,6 +26,9 @@
+ // ---- runtime: types and constants ------------------------------------------------------------------------
+ #define cudaError_t hipError_t
+ #define cudaSuccess hipSuccess
++#ifndef cudaErrorInvalidValue
++#define cudaErrorInvalidValue hipErrorInvalidValue
++#endif
+ #define cudaErrorNotReady hipErrorNotReady
+ #define cudaErrorMemoryAllocation hipErrorOutOfMemory
+ #define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
+@@ -309,3 +312,32 @@ static __device__ __forceinline__ unsigned int strata_byte_perm(unsigned int x,
+ #define __byte_perm(x, y, s) strata_byte_perm((unsigned int) (x), (unsigned int) (y), (unsigned int) (s))
+ 
+ #endif  // device side
++
++// Compile-only host CUDA->HIP API aliases for stock v0.2.27 on ROCm 7.14:
++#ifndef cudaDeviceP2PAttr
++#define cudaDeviceP2PAttr hipDeviceP2PAttr
++#endif
++#ifndef cudaDeviceGetP2PAttribute
++#define cudaDeviceGetP2PAttribute hipDeviceGetP2PAttribute
++#endif
++#ifndef cudaDevP2PAttrPerformanceRank
++#define cudaDevP2PAttrPerformanceRank hipDevP2PAttrPerformanceRank
++#endif
++#ifndef cudaDevP2PAttrAccessSupported
++#define cudaDevP2PAttrAccessSupported hipDevP2PAttrAccessSupported
++#endif
++#ifndef cudaDevP2PAttrNativeAtomicSupported
++#define cudaDevP2PAttrNativeAtomicSupported hipDevP2PAttrNativeAtomicSupported
++#endif
++#ifndef cudaDevP2PAttrCudaArrayAccessSupported
++#define cudaDevP2PAttrCudaArrayAccessSupported hipDevP2PAttrHipArrayAccessSupported
++#endif
++#ifndef cudaDeviceGetPCIBusId
++#define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
++#endif
++#ifndef cudaDevAttrIntegrated
++#define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
++#endif
++#ifndef cudaDevAttrKernelExecTimeout
++#define cudaDevAttrKernelExecTimeout hipDeviceAttributeKernelExecTimeout
++#endif

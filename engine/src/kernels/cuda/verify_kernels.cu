@@ -2,9 +2,13 @@
 //
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
+#include "strata/kernels/fence.cuh"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/gdn_pairing.hpp"
 #include "strata/core/bw_dense_defaults.hpp"
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+#include "strata/kernels/gfx906_dlops.hpp"
+#endif
 #include "strata/core/geometry.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/emulate.hpp"
@@ -131,6 +135,9 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
     float acc[MAX_T];
 #pragma unroll
     for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
+#if defined(STRATA_HIP_GFX906)
+    constexpr int AB_UNROLL = MAX_T <= 2 ? 5 : 2;
+#endif
 #ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite width (2048, eight passes), the same FMAs in the same order as the loop below
     if (STRATA_GDN_AB_Q4W(fast) && n == 2048) {
 #pragma unroll
@@ -183,7 +190,10 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
                 acc[t] = a;
             }
         }
-    } else
+    } else {
+#if defined(STRATA_HIP_GFX906)
+#pragma unroll AB_UNROLL
+#endif
     for (int j = lane; j < n / 8; j += 32) {
         const uint4 wv = __ldg(w4 + j);
         const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
@@ -203,6 +213,7 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
             a = fmaf(w6, xb.z, a); a = fmaf(w7, xb.w, a);
             acc[t] = a;
         }
+    }
     }
 #pragma unroll
     for (int t = 0; t < MAX_T; ++t) {
@@ -459,7 +470,11 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         }
         // every thread takes the shuffles, as the single-token kernel does: inside the `rg == 0` branch hipcc on
         // gfx1151 gave another rounding for 3% of the outputs (gdn_parity section 5 on Aurora)
+        #if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+        sq_part = strata::kernels::gfx906::wave32_sum_gfx906(sq_part);
+#else
         for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+#endif
         if (rg == 0 && (col & 31) == 0) wsum[col >> 5] = sq_part;
         __syncthreads();
         if (rg == 0) {
@@ -477,7 +492,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     }
 }
 
-#if !defined(__HIPCC__)
+#if (!defined(__HIPCC__) || defined(STRATA_HIP_GFX906))
 // Deferred recurrence is an experimental rank-one expansion: it preserves FP32 storage but changes rounding.
 // Each CTA owns one (slot, head), including its counter. No host-side phase decision enters graph capture.
 #if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ >= 13 && !defined(STRATA_EXPERIMENTAL_SM60)
@@ -751,7 +766,11 @@ __global__ void __launch_bounds__(S * RG) gdn_out_norm_kernel(const float* __res
         oc = y[(size_t) t * value_dim + head * S + col];
         sq_part = oc * oc;
     }
-    for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+    #if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+        sq_part = strata::kernels::gfx906::wave32_sum_gfx906(sq_part);
+#else
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+#endif
     if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
     __syncthreads();
     if (rg == 0) {
@@ -1249,6 +1268,9 @@ __global__ void mtp_select_kernel(const float* __restrict__ R_src, int64_t strid
                                   const int32_t* __restrict__ row_dev, float* __restrict__ R_dst,
                                   int32_t* __restrict__ tok_dst, int32_t* out, int j, const float* probs, float* out_p) {
     const int row = *row_dev;
+#if defined(STRATA_HIP_GFX906)
+#pragma unroll 8
+#endif
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < stride; i += (int64_t) gridDim.x * blockDim.x)
         R_dst[i] = R_src[(size_t) row * stride + i];
     __syncthreads();
@@ -1369,10 +1391,10 @@ void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* i
     check("row_top_prob");
 }
 
-#if !defined(STRATA_HIP_GFX906)   // wave32 kernels (CUDA and RDNA HIP; wave64 gfx906 keeps the one-block kernels)
+// Multi-block head kernels: CUDA, RDNA HIP (#3264) and gfx906 (opt-in STRATA_MULTI_BLOCK_ARGMAX=1).
 namespace {
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 constexpr int kArgMaxBlocks = 128, kArgThreads = 256, kTopBlocks = 32;   // RDNA HIP (#3264): single-warp blocks, no block barrier
 #else
 constexpr int kArgMaxBlocks = 128, kArgThreads = 256, kTopBlocks = 8;
@@ -1427,6 +1449,9 @@ __global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int 
     const int lo = b * per_block, hi = min(n, lo + per_block);
     float bv = __int_as_float(0xff800000);   // -inf
     int bi = n;
+#if defined(STRATA_HIP_GFX906)
+#pragma unroll 8
+#endif
     for (int v = lo + (int) threadIdx.x; v < hi; v += (int) blockDim.x) {
         const float s = l[v];
         if (s > bv) { bv = s; bi = v; }
@@ -1436,12 +1461,12 @@ __global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int 
     if (threadIdx.x == 0) {
         pv[b] = bv;
         pi[b] = bi;
-        __threadfence();
+        STRATA_FENCE_RELEASE();
         last = atomicAdd(counter, 1u) == (unsigned) (nb - 1);
     }
     __syncthreads();
     if (!last) return;
-    __threadfence();
+    STRATA_FENCE_ACQUIRE();
     bv = __int_as_float(0xff800000);
     bi = n;
     if ((int) threadIdx.x < nb) {
@@ -1489,11 +1514,11 @@ __global__ void row_top_prob_split_kernel(const float* __restrict__ logits, int 
     for (int i = vt; i < n_vocab; i += 1024) s += __expf(l[i] - m);
     for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
     if ((threadIdx.x & 31) == 0) parts[vt >> 5] = s;
-    __threadfence();
+    STRATA_FENCE_RELEASE();
     if (blockDim.x > 32) __syncthreads();
     if (threadIdx.x != 0) return;
     if (atomicAdd(&rows[row].counter, 1u) != (unsigned) (gridDim.x - 1)) return;
-    __threadfence();
+    STRATA_FENCE_ACQUIRE();
     float tot = 0.0f;
     for (int w = 0; w < 32; ++w) tot += ((volatile const float*) parts)[w];
     probs[row] = 1.0f / tot;
@@ -1541,26 +1566,6 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
         logits, n_vocab, ids, probs, (TopRow*) scratch);
     check("row_top_prob_split");
 }
-#else
-uint64_t argmax_rows_scratch_bytes(int) { return 0; }
-void argmax_rows(const float*, int, int, void*, int32_t*, void*) {
-    std::fprintf(stderr, "argmax_rows: not built for this backend\n");
-    std::exit(1);
-}
-void argmax_rows_val_idx(const float*, int, int, int, void*, float*, int32_t*, void*) {
-    std::fprintf(stderr, "argmax_rows_val_idx: not built for this backend\n");
-    std::exit(1);
-}
-void argmax_merge_halves(const float*, const int32_t*, const float*, const int32_t*, int, int32_t*, void*) {
-    std::fprintf(stderr, "argmax_merge_halves: not built for this backend\n");
-    std::exit(1);
-}
-uint64_t row_top_prob_scratch_bytes(int) { return 0; }
-void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void*,
-                        void* stream) {
-    row_top_prob(logits, n_rows, n_vocab, ids, probs, stream);
-}
-#endif
 
 namespace {
 // grid (kNonfiniteBlocks, rows): block b of row t scans [b * per_block, +per_block) and writes its own word.  The
@@ -1601,7 +1606,12 @@ void or_u32_rows(uint32_t* dst, const uint32_t* src, int n, void* stream) {
 
 bool multi_block_head_ops() {
 #if defined(STRATA_HIP_GFX906)
-    return false;
+    // gfx906: opt-in (STRATA_MULTI_BLOCK_ARGMAX=1)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MULTI_BLOCK_ARGMAX");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
 #else
     static const int env = [] {
         const char* v = std::getenv("STRATA_MULTI_BLOCK_ARGMAX");
@@ -1625,7 +1635,7 @@ bool multi_block_head_ops() {
 
 bool argmax_rows_wanted() {
 #if defined(STRATA_HIP_GFX906)
-    return false;
+    return multi_block_head_ops();
 #else
     static const int env = [] {
         const char* v = std::getenv("STRATA_ARGMAX_ROWS");
@@ -1847,7 +1857,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     check("gdn_ab_multi");
 }
 
-#if !defined(__HIPCC__)
+#if !defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
 void gdn_step_norm_groups_deferred(const GdnDeferredGroups& groups, const float* h, int C, const float* gate,
         const float* beta, const float* z, const float* gamma, float eps, float* y, int hk, int hv, void* stream) {
     if (groups.n < 1 || groups.n > kVerifyMaxT || !h || !gate || !beta || !z || !gamma || !y || hk <= 0 || hv <= 0 || hv % hk || C < S * (2 * hk + hv)) {
@@ -2430,7 +2440,7 @@ __global__ void __launch_bounds__(NT) resident_plan_kernel(const int32_t* __rest
         counts[1] = final_entries;
         counts[2] = 0;
         if (skip != nullptr) {
-            __threadfence();
+            STRATA_FENCE_RELEASE();
             *skip = ring;
         }
     }
@@ -3156,7 +3166,7 @@ __global__ void resident_plan_par_kernel(const int32_t* __restrict__ ids, int n,
             counts[2] = 0;
         }
     }
-    __threadfence();
+    STRATA_FENCE_RELEASE();
     __syncthreads();
     if (i == 0) *skip = ring;
 }

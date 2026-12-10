@@ -1,4 +1,5 @@
 // src/kernels/cuda/elementwise.cu - P2.S5's glue kernels.  See the header for why each exists.
+#include "strata/kernels/fence.cuh"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/dp4a.hpp"
 
@@ -207,17 +208,17 @@ void silu_inplace(float* x, int64_t n, void* stream) {
 /// memory stays in the GPU's L2 until the stream is synchronized - the host never saw the ring (tests/hip/handoff:
 /// 0 of 100 rings seen without a sync; volatile, a system-scope atomic store or a fence after the store: 100 of 100).
 __global__ void doorbell_ring_kernel(uint32_t* seq) {
-    __threadfence_system();
+    STRATA_FENCE_SYSTEM_RELEASE();
     *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
 #if defined(__HIPCC__)  // #697: HIP only; on RDNA4 the volatile store alone can sit in L2 until the stream syncs
-    __threadfence_system();
+    STRATA_FENCE_SYSTEM_RELEASE();
 #endif
 }
 
 __global__ void doorbell_wait_kernel(const volatile uint32_t* flag, const volatile uint32_t* seq) {
     const uint32_t want = *seq;
     while (*flag != want) strata_spin_pause();
-    __threadfence_system();
+    STRATA_FENCE_SYSTEM_RELEASE();
 }
 
 void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) {
@@ -243,7 +244,7 @@ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const vol
     if (threadIdx.x == 0) {
         if (wait_flag != nullptr) {   // 143-amdk: the wait_flag_ge launch folded in
             while (*wait_flag < wait_value) strata_spin_pause();
-            __threadfence_system();
+            STRATA_FENCE_SYSTEM_RELEASE();
         }
         int h = 0;
         const int c = *count;
@@ -496,16 +497,59 @@ void copy_rows_from_mapped_after(const uint32_t* flag, uint32_t value, float* ds
     copy_rows_from_mapped_kernel<<<(unsigned) rows, 128, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const volatile float4*) src, width / 4, hit_rows, count, (const volatile uint32_t*) flag, value);
 }
-void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
+void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream, int max_blocks) {
     if (n <= 0) return;
     if ((n & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
         std::fprintf(stderr, "copy_from_mapped: n must be a multiple of 4 and both pointers 16-byte aligned\n");
         std::exit(1);
     }
     const int64_t n4 = n / 4;
-    const int blocks = (int) ((n4 + 255) / 256 < 64 ? (n4 + 255) / 256 : 64);
+    const int64_t cap = max_blocks < 1 ? 1 : max_blocks;
+    const int blocks = (int) ((n4 + 255) / 256 < cap ? (n4 + 255) / 256 : cap);
     copy_from_mapped_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>((float4*) dst, (const volatile float4*) src, n4);
     check_launch("copy_from_mapped");
+}
+
+constexpr int kMappedBatch = 64;
+struct MappedCopyBatch {
+    float4* dst[kMappedBatch];
+    const float4* src[kMappedBatch];
+    int64_t n4[kMappedBatch];
+    int count;
+};
+__global__ void copy_from_mapped_batch_kernel(MappedCopyBatch a) {
+    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, st = (int64_t) gridDim.x * blockDim.x;
+    for (int c = 0; c < a.count; ++c) {
+        float4* __restrict__ d = a.dst[c];
+        const volatile float4* s = (const volatile float4*) a.src[c];
+        for (int64_t i = i0; i < a.n4[c]; i += st) {
+            const float4 v = const_cast<const float4*>(s)[i];
+            d[i] = v;
+        }
+    }
+}
+void copy_from_mapped_batch(float* const* dst, const float* const* src, const int64_t* n, int count, void* stream,
+                            int max_blocks) {
+    const int64_t cap = max_blocks < 1 ? 1 : max_blocks;
+    for (int c0 = 0; c0 < count; c0 += kMappedBatch) {
+        MappedCopyBatch a{};
+        int64_t most = 0;
+        for (int c = c0; c < count && a.count < kMappedBatch; ++c) {
+            if ((n[c] & 3) != 0 || ((uintptr_t) dst[c] & 15) != 0 || ((uintptr_t) src[c] & 15) != 0) {
+                std::fprintf(stderr, "copy_from_mapped_batch: n must be a multiple of 4 and both pointers 16-byte aligned\n");
+                std::exit(1);
+            }
+            a.dst[a.count] = (float4*) dst[c];
+            a.src[a.count] = (const float4*) src[c];
+            a.n4[a.count] = n[c] / 4;
+            most = a.n4[a.count] > most ? a.n4[a.count] : most;
+            ++a.count;
+        }
+        if (most == 0) continue;
+        const int blocks = (int) ((most + 255) / 256 < cap ? (most + 255) / 256 : cap);
+        copy_from_mapped_batch_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(a);
+        check_launch("copy_from_mapped_batch");
+    }
 }
 
 // The fence after the doorbell's ring: 0.2.x HIP only (#697: on RDNA4 the volatile store alone can sit in L2 until the stream syncs).
@@ -527,11 +571,11 @@ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32
         ids_out[threadIdx.x] = ids[threadIdx.x];
         if (w_out != nullptr) w_out[threadIdx.x] = w[threadIdx.x];
     }
-    __threadfence_system();
+    STRATA_FENCE_SYSTEM_RELEASE();
     __syncthreads();
     if (threadIdx.x == 0) {
         *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
-        if (fence_after) __threadfence_system();   // after the ring: HIP always (#697), CUDA only for STRATA_PEER_AUTONOMOUS
+        if (fence_after) STRATA_FENCE_SYSTEM_RELEASE();   // after the ring: HIP always (#697), CUDA only for STRATA_PEER_AUTONOMOUS
     }
 }
 
@@ -546,14 +590,14 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
     }
     if (__syncthreads_or(any_miss)) {
         for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
-        __threadfence_system();
+        STRATA_FENCE_SYSTEM_RELEASE();
     } else if ((int) threadIdx.x < k) {
-        __threadfence_system();
+        STRATA_FENCE_SYSTEM_RELEASE();
     }
     __syncthreads();
     if (threadIdx.x == 0) {
         *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
-        if (fence_after) __threadfence_system();
+        if (fence_after) STRATA_FENCE_SYSTEM_RELEASE();
     }
 }
 
@@ -564,12 +608,12 @@ __global__ void doorbell_publish_value_kernel(const float* __restrict__ x, const
                                               float* w_out, uint32_t* seq, uint32_t value) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
     if ((int) threadIdx.x < k) { ids_out[threadIdx.x] = ids[threadIdx.x]; w_out[threadIdx.x] = w[threadIdx.x]; }
-    __threadfence_system();
+    STRATA_FENCE_SYSTEM_RELEASE();
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence_system();
+        STRATA_FENCE_SYSTEM_RELEASE();
         *(volatile uint32_t*) seq = value;
-        __threadfence_system();
+        STRATA_FENCE_SYSTEM_RELEASE();
     }
 }
 

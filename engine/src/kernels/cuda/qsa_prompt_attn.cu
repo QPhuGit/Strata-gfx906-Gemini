@@ -3391,6 +3391,9 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
 
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
+#if defined(STRATA_HIP_GFX906) && !defined(STRATA_KV_FP8)
+    if (qsa_prompt_attn_gfx906_batch(q, pools, ids, steps, cap, s, attn, n_q, stream)) return true;
+#endif
     if (n_q <= 0) return true;
     bool volta = false, turing = false, t75 = false;   // per call, from the CURRENT device (a layer split can mix Turing with newer cards)
     {   // sm_75 or newer: the MMA above compiles for both.  sm_80+ runs the cp.async kernel (launch_i8); Turing has

@@ -55,6 +55,13 @@ inline AmdGen classify_amd_gen(const char* gcn_arch) noexcept {
     return AmdGen::Unknown;
 }
 
+inline bool is_amd_gfx9_arch(const char* gcn_arch) noexcept {
+    return arch_is_prefix(gcn_arch, "gfx9");
+}
+inline bool is_amd_gfx906_arch(const char* gcn_arch) noexcept {
+    return arch_is_prefix(gcn_arch, "gfx906");
+}
+
 inline bool is_known_amd_igpu_arch(const char* gcn_arch) noexcept {
     return arch_is_exact(gcn_arch, "gfx1103") ||
            arch_is_exact(gcn_arch, "gfx1150") ||

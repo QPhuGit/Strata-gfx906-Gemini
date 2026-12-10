@@ -177,6 +177,7 @@ __global__ void gr_norm_rs_kernel(const float* __restrict__ R, const float* __re
         if (xn16_lo) xn16_lo[xo + d] = bf_lo(v, h);
     }
 }
+template <bool Packed16>
 __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
                                 const float* __restrict__ g, float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
                                 int64_t T, uint16_t* __restrict__ mixed_h, uint16_t* __restrict__ mixed16_lo) {
@@ -187,8 +188,15 @@ __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __rest
 #pragma unroll
     for (int c = 0; c < HC; ++c) {
         const int64_t j = t * D + c * N + d;
+        float gv;
+        if constexpr (Packed16) {
+            const __half2 h2 = reinterpret_cast<const __half2*>(g)[t * D + (c * N + d) / 2];
+            gv = (d & 1) ? __half2float(h2.y) : __half2float(h2.x);
+        } else {
+            gv = g[j];
+        }
         const float x = R[j] * rs[t * HC + c] * w[c * N + d];   // gr_norm_kernel's value, bit for bit
-        s = fmaf(x, sigm(g[j]), s);
+        s = fmaf(x, sigm(gv), s);
     }
     s /= (float) HC;
     if (mixed) mixed[i] = s;
@@ -686,8 +694,15 @@ __global__ void gdn_conv_l2_kernel(const float* __restrict__ hist, const float* 
             // gdn_l2_kernel as the compiler built it: the first xor step adds the partner's rounded square to an
             // unrounded own one (an fma), the other steps are plain adds - spelled out so no contraction can differ
             float sq = __fmaf_rn(v, v, __shfl_xor_sync(0xffffffffu, __fmul_rn(v, v), 16));
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+            sq = __fadd_rn(sq, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(sq), 0x128, 0xf, 0xf, false)));
+            sq = __fadd_rn(sq, __shfl_xor_sync(0xffffffffu, sq, 4));
+            sq = __fadd_rn(sq, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(sq), 0x4E,  0xf, 0xf, false)));
+            sq = __fadd_rn(sq, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(sq), 0xB1,  0xf, 0xf, false)));
+#else
 #pragma unroll
             for (int o = 8; o > 0; o >>= 1) sq = __fadd_rn(sq, __shfl_xor_sync(0xffffffffu, sq, o));
+#endif
             if ((threadIdx.x & 31) == 0) part[j][threadIdx.x >> 5] = sq;
         }
         __syncthreads();
@@ -3562,9 +3577,15 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
 }
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
-    gr_mix_r_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
-                                                                          mixed_h, mixed16_lo);
+    gr_mix_r_kernel<false><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
+                                                                                  mixed_h, mixed16_lo);
     check("gr_mix_r");
+}
+void gr_mix_r_h16(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
+                  int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
+    gr_mix_r_kernel<true><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
+                                                                                mixed_h, mixed16_lo);
+    check("gr_mix_r_h16");
 }
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
@@ -3773,6 +3794,8 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
 #if !defined(__HIPCC__)
             // Desktop sm_120 (excluding sm_121 Spark): bit-exact register-fused conv+L2 default ON (=0 opts out).
             fused_mode = is_desktop_sm120() ? 1 : 0;
+#elif defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+            fused_mode = 1;
 #else
             fused_mode = 0;
 #endif
@@ -3847,7 +3870,14 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
     }
     if (variant == 1) {
         if (T > 0) {
-            static const int pp = [] { const char* v = std::getenv("STRATA_GDN_PP"); return v ? std::atoi(v) : 0; }();
+            static const int pp = [] {
+                const char* v = std::getenv("STRATA_GDN_PP");
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+                return v ? std::atoi(v) : 2;
+#else
+                return v ? std::atoi(v) : 0;
+#endif
+            }();
             if (pp == 2)
                 gdn_rec_quad2c_kernel<<<HV * (S / C2CB), QTH, 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
             else if (pp)
@@ -4020,7 +4050,14 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
     // Aurora (S23): four lanes per column + the grid-stride norm, the same bits (tests/hip/gdn_rec_head.cpp);
     // STRATA_GDN_HEAD=1 (on by default on gfx1151; off with STRATA_GDN_HEAD=0 or STRATA_GDN_REC_HEADS) takes them
     // (AMD builds only; the arch defaults set STRATA_GDN_HEAD=1 on gfx1151 and leave other cards on the earlier kernels)
-    static const bool head = [] { const char* v = std::getenv("STRATA_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool head = [] {
+        const char* v = std::getenv("STRATA_GDN_HEAD");
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+        return v == nullptr || v[0] == '\0' || std::atoi(v) != 0;
+#else
+        return v != nullptr && std::atoi(v) != 0;
+#endif
+    }();
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
     gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, true);
 }

@@ -1,3 +1,17 @@
+<!-- STRATA-GFX906-GEMINI-BANNER -->
+> This fork extends upstream **Strata v0.2.29** (`0.1.77`) with general AMD HIP & `gfx906` (Radeon Pro VII / Radeon VII / Instinct MI50 16 GB & 32 GB / MI60) Wave64 DLOPS (`v_dot4_i32_i8`, `v_dot2_f32_f16`, `v_fma_mix_f32`, GFX9 DPP + `ds_swizzle_b32`), dynamic `librocblas` Tensile FP16 prefill, `DFlash 2` Wave64 speculative decoding, and NUMA-aware AVX2 host optimizations — **with zero 16 GB / MI50 hardcoding, automatic GPU/ISA rollback, 100% Bitwise-Exact default, and opt-in `STRATA_G906_FAST_RO=1`**.
+>
+> - **5-Gate Quality Verified vs Pure Upstream Stock (`STRATA_DUMP_FIRST_LOGITS` `248,320 × f32` + `--window-hashes` + `needle_bench.py`):** `Gemini_StrictExact` achieves **`0.00e+00` bitwise parity up to `37,886` tokens**; `Gemini_Golden_F16` & `Gemini_FastRO` achieve **`KL = 1.43e-04..5.71e-04`**, **`20/20` Top-5**, **`0` SureFlip**, and **`3/3` Needle 32K FOUND** (`5/5` CTest PASS).
+> - **`Qwen4-35B-A3B` (`strata-q4-lite 0.1.77`, MI50 32 GB, `100% VRAM`):** **`9,596 × v_dot4_i32_i8`**, GFX9 DPP + `ds_swizzle_b32`, `global_load` MoE, default HIP Graph ON — **`60.5 tok/s`** plain, **`68.1 tok/s`** MTP `--spec 1` (`1/1 IDENTICAL`), **`63.1 tok/s`** `--spec 2`, **`36.2 tok/s`** Loop adapter.
+> - **`Inkling-2-Mini v2` (`strata-inkling 0.1.77`, MI50 32 GB, `FP16 KV`):** Tiled `fdot2` FlashAttn + bundled `rocBLAS 5.5` HSS tuning (`[selfcheck] PASS`) — **`497.4 ppts`** @ 1K / **`567–633 ppts`** @ 4K, **`51.4–67.4 tok/s`** with `DFlash 2`.
+> - **`Qwen3.8-Flash-Next` (`strata 0.1.77`, `IQ3_S`, `--kv int8`):** Up to **`69.0 tok/s`** chat / **`643.5`** 4K / **`695.3 tok/s`** 16K (**100% bitwise-exact decode default**), or up to **`71.1 tok/s`** chat (`0.50 s` TTFT) / **`669.6`** 4K / **`731.9 tok/s`** 16K with opt-in **`STRATA_G906_FAST_RO=1`** (`0` active VGPR spills).
+> - **Docker Hub (`qphu/strata-gfx906-gemini`) & Docs:** Ultra-slim **`~481 MB`** Ubuntu 24.04 + ROCm 7.14 image shipping all 4 engines (`strata`, `strata-inkling`, `strata-q4-lite`, `strata-q4-gguf` + `strata-topo`) under clean SemVer tags (`2.3.0`, `2.3`, `2`, `latest`) — see [**`docs/GFX906_OPTIMIZATION.md`**](docs/GFX906_OPTIMIZATION.md) & [**`docs/DOCKER_GFX906.md`**](docs/DOCKER_GFX906.md).
+>
+> **General AMD HIP & Vega 20 (`gfx906`) Unified Build — Release `v2.3.0` / Strata `v0.2.29` (`0.1.77`)**
+> - *Optimization engineering & ISA analysis developed with **Gemini Argon and Neon**.*
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">

@@ -70,6 +70,13 @@ namespace {
 
 constexpr int QK = 256;
 constexpr int Q8K = 32;
+template<bool M24>
+__device__ __forceinline__ int strata_imul(int a, int b) {
+#if defined(STRATA_HIP_GFX906)
+    if constexpr (M24) return __mul24(a, b);
+#endif
+    return a * b;
+}
 constexpr int QI = 32;
 constexpr int VDR = 2;
 constexpr int WARPS = 4;
@@ -201,6 +208,7 @@ __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gat
 }
 
 // Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
+template<bool M24 = false>
 __device__ __forceinline__ float q5_q8_dot_impl(
     const int* __restrict__ vl, const int* __restrict__ vh, const int* __restrict__ u,
     const uint8_t* __restrict__ sc, const uint8_t* __restrict__ m, const half2& dm5,
@@ -217,8 +225,8 @@ __device__ __forceinline__ float q5_q8_dot_impl(
         const int v1i = vl1i | vh1i;
         const int dot1 = STRATA_DP4A(v0i, u[2 * i], STRATA_DP4A(v1i, u[2 * i + 1], 0));
         const int dot2 = STRATA_DP4A(0x01010101, u[2 * i], STRATA_DP4A(0x01010101, u[2 * i + 1], 0));
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);
+        sumf_d += d8[i] * strata_imul<M24>(dot1, sc[i]);
+        sumf_m += d8[i] * strata_imul<M24>(dot2, m[i]);
     }
     const float2 dm5f = __half22float2(dm5);
     return dm5f.x * sumf_d - dm5f.y * sumf_m;
@@ -475,13 +483,12 @@ __device__ __align__(4) int8_t iq4nl_values[16] = {
 
 __device__ __forceinline__ int2 iq4_table_lookup(int q4) {
 #if defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
-    // AMD: llama.cpp's HIP lookup (see iq_kernels.cu get_int_from_table_16): 4 v_perm_b32 per 8 values
-    const uint32_t* v32 = reinterpret_cast<const uint32_t*>(iq4nl_values);
+    constexpr uint32_t v0 = 0xBFAD9881u, v1 = 0xF6EADDCFu, v2 = 0x26190D01u, v3 = 0x71594535u;
     const uint32_t q_even = (uint32_t) q4, q_odd = (uint32_t) q4 >> 4;
-    const uint32_t el = __builtin_amdgcn_perm(v32[1], v32[0], q_even & 0x07070707u);
-    const uint32_t ol = __builtin_amdgcn_perm(v32[1], v32[0], q_odd & 0x07070707u);
-    const uint32_t eh = __builtin_amdgcn_perm(v32[3], v32[2], q_even & 0x07070707u);
-    const uint32_t oh = __builtin_amdgcn_perm(v32[3], v32[2], q_odd & 0x07070707u);
+    const uint32_t el = __builtin_amdgcn_perm(v1, v0, q_even & 0x07070707u);
+    const uint32_t ol = __builtin_amdgcn_perm(v1, v0, q_odd & 0x07070707u);
+    const uint32_t eh = __builtin_amdgcn_perm(v3, v2, q_even & 0x07070707u);
+    const uint32_t oh = __builtin_amdgcn_perm(v3, v2, q_odd & 0x07070707u);
     return make_int2((int) __builtin_amdgcn_perm(eh, el, 0x03020100u | ((q_even & 0x08080808u) >> 1)),
                      (int) __builtin_amdgcn_perm(oh, ol, 0x03020100u | ((q_odd & 0x08080808u) >> 1)));
 #else
@@ -561,6 +568,7 @@ __global__ void native_iq4_xs_mmvq_kernel(const IQ4XSBlock* __restrict__ w,
 }
 
 // Exact pinned vec_dot_q4_K_q8_1_impl_vmmq expression and integer dot order.
+template<bool M24 = false>
 __device__ __forceinline__ float q4_q8_dot_impl(
     const int* __restrict__ v, const int* __restrict__ u,
     const uint8_t* __restrict__ sc, const uint8_t* __restrict__ m, const half2& dm4,
@@ -573,8 +581,8 @@ __device__ __forceinline__ float q4_q8_dot_impl(
         const int v1i = (v[1] >> (4 * i)) & 0x0f0f0f0f;
         const int dot1 = STRATA_DP4A(v1i, u[2 * i + 1], STRATA_DP4A(v0i, u[2 * i], 0));
         const int dot2 = STRATA_DP4A(0x01010101, u[2 * i + 1], STRATA_DP4A(0x01010101, u[2 * i], 0));
-        sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);
+        sumf_d += d8[i] * strata_imul<M24>(dot1, sc[i]);
+        sumf_m += d8[i] * strata_imul<M24>(dot2, m[i]);
     }
     const float2 dm4f = __half22float2(dm4);
     return dm4f.x * sumf_d - dm4f.y * sumf_m;
@@ -659,6 +667,7 @@ __global__ void native_q4_k_mmvq_kernel(const Q4KBlock* __restrict__ w,
 
 // Exact pinned vec_dot_q6_K_q8_1: keep signed per-16-element scales,
 // signed-byte subtraction, DP4A order, and the float accumulation sequence.
+template<bool M24 = false>
 __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
                                               const int8_t* __restrict__ scales,
                                               float d, const float* __restrict__ d8) {
@@ -668,13 +677,14 @@ __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __res
         const int sc = scales[4 * i];
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-        const int vi = __vsubss4(vil | vih, 0x20202020);
-        sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+        const int vi = (((vil | vih) + 0x60606060) ^ 0x80808080);
+        sumf += d8[i] * strata_imul<M24>(STRATA_DP4A(vi, u[i], 0), sc);
     }
     return d * sumf;
 }
 // q6_q8_dot_impl with the two scales already in registers (#6526: shared by Q6KTraits on CUDA & HIP and by
 // CUDA's interleaved kernels): the same expression in the same order
+template<bool M24 = false>
 __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restrict__ u, int sc0, int sc1, float d,
                                             const float* __restrict__ d8) {
     float sumf = 0.0f;
@@ -684,8 +694,8 @@ __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restr
         const int sc = scs[i];
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-        const int vi = __vsubss4(vil | vih, 0x20202020);
-        sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
+        const int vi = (((vil | vih) + 0x60606060) ^ 0x80808080);
+        sumf += d8[i] * strata_imul<M24>(STRATA_DP4A(vi, u[i], 0), sc);
     }
     return d * sumf;
 }
@@ -953,7 +963,10 @@ struct Q5KTraits {
         r.dm = bq5->dm;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 bq8, int iqs) {
+    static constexpr bool HAS_M24 = true;
+    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 bq8, int iqs) { return apply_m<false>(r, bq8, iqs); }
+    template<bool M24>
+    __device__ static float apply_m(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 bq8, int iqs) {
         int u[4];
         float d8[2];
 #pragma unroll
@@ -965,7 +978,7 @@ struct Q5KTraits {
             u[2 * i + 1] = q8[4];
         }
         const uint8_t* sc = reinterpret_cast<const uint8_t*>(r.aux);
-        return q5_q8_dot_impl(r.vl, r.vh, u, sc, sc + 2, r.dm, d8);
+        return q5_q8_dot_impl<M24>(r.vl, r.vh, u, sc, sc + 2, r.dm, d8);
     }
 };
 struct Q4KTraits {
@@ -992,7 +1005,10 @@ struct Q4KTraits {
         r.dm = bq4->dm;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 bq8, int iqs) {
+    static constexpr bool HAS_M24 = true;
+    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 bq8, int iqs) { return apply_m<false>(r, bq8, iqs); }
+    template<bool M24>
+    __device__ static float apply_m(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 bq8, int iqs) {
         int u[4];
         float d8[2];
 #pragma unroll
@@ -1004,7 +1020,7 @@ struct Q4KTraits {
             u[2 * i + 1] = q8[4];
         }
         const uint8_t* sc = reinterpret_cast<const uint8_t*>(r.aux);
-        return q4_q8_dot_impl(r.v, u, sc, sc + 2, r.dm, d8);
+        return q4_q8_dot_impl<M24>(r.v, u, sc, sc + 2, r.dm, d8);
     }
 };
 struct Q20Traits {
@@ -1084,7 +1100,10 @@ struct Q6KTraits {
         r.d = w->d;
         return r;
     }
-    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 x, int iqs) {
+    static constexpr bool HAS_M24 = true;
+    __device__ static float apply(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 x, int iqs) { return apply_m<false>(r, x, iqs); }
+    template<bool M24>
+    __device__ static float apply_m(const W& r, const Q81Block* STRATA_PDL_RESTRICT_SM90 x, int iqs) {
         int u[2];
         float d8[2];
 #pragma unroll
@@ -1092,7 +1111,7 @@ struct Q6KTraits {
             u[i] = reinterpret_cast<const int*>(x[r.bq8_offset + 2 * i].qs)[iqs % 8];
             d8[i] = __low2float(x[r.bq8_offset + 2 * i].ds);
         }
-        return q6_q8_dot_sc(r.vl, r.vh, u, r.sc0, r.sc1, r.d, d8);
+        return q6_q8_dot_sc<M24>(r.vl, r.vh, u, r.sc0, r.sc1, r.d, d8);
     }
 };
 struct IQ4XSTraits {
@@ -1268,7 +1287,11 @@ static bool s26_tsum_on() {
 // S26 STRATA_LFUSE (PAIR): blocks n_out.. compute the same rows of w2 into y2 (two matrices of one shape on one
 // input in one launch; each output's code is the single matrix's)
 template<typename F, int NCOLS, int NW, int ROWS, bool TS = false, bool PAIR = false>
+#if defined(__gfx906__)
+__launch_bounds__(NW * WARP, (ROWS <= 2 ? 2 : 1))
+#else
 __launch_bounds__(NW * WARP, (ROWS <= 2 ? 4 : 1))
+#endif
 __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w, const Q81Block* x_, float* y_,
                                          int n_in, int n_out,
                                          const typename F::Block* __restrict__ w2 = nullptr, float* __restrict__ y2 = nullptr) {
@@ -1452,7 +1475,7 @@ template<> struct B6X<Q6KTraits> {
         for (int i = 0; i < 2; ++i) {
             const int vil = (w.vl >> (4 * i)) & 0x0f0f0f0f;
             const int vih = ((w.vh >> (4 * i)) << 4) & 0x30303030;
-            const int vi = __vsubss4(vil | vih, 0x20202020);
+            const int vi = (((vil | vih) + 0x60606060) ^ 0x80808080);
             sumf += x.d8[i] * (STRATA_DP4A(vi, x.u[i], 0) * w.sc[i]);
         }
         return w.d * sumf;
@@ -2565,29 +2588,59 @@ void launch_check() {
 // 2 KB row spent most of its time being launched and joined.  The SAME kernel serves every column count 1..8, so a
 // column's sums do not depend on how many columns (verify tokens) ride along.  STRATA_MMVQ_WAVE=0: the CUDA layout.
 bool g_wave_off = std::getenv("STRATA_MMVQ_WAVE") && std::string(std::getenv("STRATA_MMVQ_WAVE")) == "0";
-template<typename F, int NCOLS, int R>
-__launch_bounds__(256)
-__global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
-                                        float* __restrict__ y, int n_in, int n_out) {
+// Wave 1 (100% bitwise exact): R rows/wavefront (GUARD=false avoids per-row branch so R rows share activation loads)
+template<typename F, int NCOLS, int R, bool GUARD>
+__device__ __forceinline__ void wave_rows_dot(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                              float (&tmp)[NCOLS][R], int row0, int n_out, int blocks_per_row,
+                                              int x_stride, int kqs, int lane) {
     constexpr int BPIW = 64 / F::T;
-    static_assert(64 % F::T == 0, "a block's threads must tile the wavefront");
-    const int lane = int(threadIdx.x) & 63;
-    const int row0 = (int(blockIdx.x) * 4 + (int(threadIdx.x) >> 6)) * R;
-    if (row0 >= n_out) return;
-    const int blocks_per_row = n_in / F::DIV;
-    const int x_stride = n_in / Q8K;
-    const int kqs = F::kqs(lane);
-    float tmp[NCOLS][R] = {};
     for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += BPIW) {
         const int kby = kbx * F::KBY;
 #pragma unroll
         for (int i = 0; i < R; ++i) {
-            if (row0 + i < n_out) {
+            if (!GUARD || row0 + i < n_out) {
                 const typename F::W wv = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
 #pragma unroll
                 for (int j = 0; j < NCOLS; ++j) tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
             }
         }
+    }
+}
+
+template<typename F, int NCOLS, int R, bool XL = false>
+__launch_bounds__(256)
+__global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ xg,
+                                        float* __restrict__ y, int n_in, int n_out) {
+    static_assert(64 % F::T == 0, "a block's threads must tile the wavefront");
+    const int x_stride = n_in / Q8K;
+    const Q81Block* __restrict__ x = xg;
+    if constexpr (XL) {
+        extern __shared__ int4 s_wave_x4[];
+        const int4* src = reinterpret_cast<const int4*>(xg);
+        for (int i = int(threadIdx.x), n4 = NCOLS * x_stride * 9 / 4; i < n4; i += int(blockDim.x)) s_wave_x4[i] = src[i];
+        __syncthreads();
+        x = reinterpret_cast<const Q81Block*>(s_wave_x4);
+    }
+    const int lane = int(threadIdx.x) & 63;
+    const int row0 = (int(blockIdx.x) * 4 + (int(threadIdx.x) >> 6)) * R;
+    if (row0 >= n_out) return;
+    const int blocks_per_row = n_in / F::DIV;
+    const int kqs = F::kqs(lane);
+    float tmp[NCOLS][R] = {};
+    if constexpr (R == 1) {
+        constexpr int BPIW = 64 / F::T;
+        for (int kbx = lane / F::T; kbx < blocks_per_row; kbx += BPIW) {
+            const int kby = kbx * F::KBY;
+            if (row0 < n_out) {
+                const typename F::W wv = F::load(w + std::size_t(row0) * blocks_per_row + kbx, kqs);
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) tmp[j][0] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+            }
+        }
+    } else if (row0 + R <= n_out) {
+        wave_rows_dot<F, NCOLS, R, false>(w, x, tmp, row0, n_out, blocks_per_row, x_stride, kqs, lane);
+    } else {
+        wave_rows_dot<F, NCOLS, R, true>(w, x, tmp, row0, n_out, blocks_per_row, x_stride, kqs, lane);
     }
 #pragma unroll
     for (int j = 0; j < NCOLS; ++j)
@@ -2599,17 +2652,953 @@ __global__ void native_mmvq_wave_kernel(const typename F::Block* __restrict__ w,
             if (lane == 0 && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = v;
         }
 }
+
+int wave_rows() {
+    static const int r = [] {
+        const char* v = std::getenv("STRATA_MMVQ_WAVE_ROWS");
+        const int n = v ? std::atoi(v) : 1;
+        return (n == 2 || n == 4) ? n : 1;
+    }();
+    return r;
+}
+
+template<typename F>
+struct Mul24 : F {
+    __device__ static float apply(const typename F::W& r, const Q81Block* __restrict__ x, int iqs) {
+        return F::template apply_m<true>(r, x, iqs);
+    }
+};
+template<typename F, typename = void> struct HasM24 : std::false_type {};
+template<typename F> struct HasM24<F, std::void_t<decltype(F::HAS_M24)>> : std::true_type {};
+
+bool mul24_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MMVQ_MUL24");
+#if defined(STRATA_HIP_GFX906)
+        return v ? (std::atoi(v) != 0) : true;
+#else
+        return v != nullptr && std::atoi(v) != 0;
+#endif
+    }();
+    return on;
+}
+
+bool q6k_r4_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MMVQ_Q6K_R4");
+#if defined(STRATA_HIP_GFX906)
+        return v ? (std::atoi(v) != 0) : true;
+#else
+        return v != nullptr && std::atoi(v) != 0;
+#endif
+    }();
+    return on;
+}
+
+// #5033 Q6_K 4-lane kernel (opt-in STRATA_MMVQ_Q6X4=N, 100% bitwise exact to native_mmvq_wave_kernel<Q6KTraits>)
+template<int NCOLS, bool M24>
+__launch_bounds__(256)
+__global__ void q6k_wave4_kernel(const Q6KBlock* __restrict__ w, const Q81Block* __restrict__ xg, float* __restrict__ y,
+                                 int n_in, int n_out) {
+    extern __shared__ int4 s_w4_x4[];
+    const int x_stride = n_in / Q8K;
+    {
+        const int4* src = reinterpret_cast<const int4*>(xg);
+        for (int i = int(threadIdx.x), n4 = NCOLS * x_stride * 9 / 4; i < n4; i += int(blockDim.x)) s_w4_x4[i] = src[i];
+        __syncthreads();
+    }
+    const Q81Block* __restrict__ x = reinterpret_cast<const Q81Block*>(s_w4_x4);
+    const int lane = int(threadIdx.x) & 63, j = lane & 15;
+    const int row = (int(blockIdx.x) * int(blockDim.x >> 6) + (int(threadIdx.x) >> 6)) * 4 + (lane >> 4);
+    if (row >= n_out) return;
+    const int bpr = n_in / 256;
+    const int iqs0 = 4 * (j & 7);
+    const int bq8_offset = 4 * (iqs0 / 16) + (iqs0 % 16) / 8;
+    const int scale_offset = 8 * (iqs0 / 16) + (iqs0 % 16) / 4;
+    const int vh_shift = 2 * ((iqs0 % 16) / 8);
+    float p[NCOLS][4] = {};
+    for (int kbx = j >> 3; kbx < bpr; kbx += 2) {
+        const Q6KBlock* b = w + std::size_t(row) * bpr + kbx;
+        int vl[4], vh[4];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            vl[k] = load_int_b2(b->ql, iqs0 + k);
+            vh[k] = load_int_b2(b->qh, 8 * (iqs0 / 16) + iqs0 % 8 + k) >> vh_shift;
+        }
+        const float d = __half2float(b->d);
+#pragma unroll
+        for (int c = 0; c < NCOLS; ++c) {
+            const Q81Block* xb = x + std::size_t(c) * x_stride + kbx * 8 + bq8_offset;
+            const float d8[2] = {__low2float(xb[0].ds), __low2float(xb[2].ds)};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int u[2] = {reinterpret_cast<const int*>(xb[0].qs)[iqs0 % 8 + k],
+                                  reinterpret_cast<const int*>(xb[2].qs)[iqs0 % 8 + k]};
+                p[c][k] += q6_q8_dot_impl<M24>(vl[k], vh[k], u, b->scales + scale_offset, d, d8);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NCOLS; ++c) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+#pragma unroll
+            for (int off = 8; off > 0; off >>= 1) p[c][k] += __shfl_xor(p[c][k], off, 64);
+        if (j == 0) y[std::size_t(c) * n_out + row] = (p[c][0] + p[c][2]) + (p[c][1] + p[c][3]);
+    }
+}
+
+inline bool g906_fast_ro_on() {
+    static const bool on = [] {
+        const char* f = std::getenv("STRATA_G906_FAST_RO");
+        return f != nullptr && (f[0] == '1' || f[0] == 't' || f[0] == 'a');
+    }();
+    return on;
+}
+
+struct WaveLds { int xl_t = 0, q6_t = 0, iacc = 0; };
+WaveLds wave_lds() {
+    static const WaveLds c = [] {
+        WaveLds w;
+        const auto num = [](const char* n) { const char* v = std::getenv(n); return v ? std::atoi(v) : 0; };
+        w.xl_t = num("STRATA_MMVQ_XLDS");
+        w.q6_t = num("STRATA_MMVQ_Q6X4");
+        const char* v = std::getenv("STRATA_MMVQ_IACC_XLDS");
+        if (!v || !*v) {
+            w.iacc = g906_fast_ro_on() ? 7 : 0;
+        } else if (std::string(v) == "0") {
+            w.iacc = 0;
+        } else {
+            const std::string t(v);
+            if (t == "1" || t == "all" || t == "7") w.iacc = 7;
+            else w.iacc = (t.find("q6k") != std::string::npos ? 1 : 0) |
+                          (t.find("q4k") != std::string::npos ? 2 : 0) |
+                          (t.find("q5k") != std::string::npos ? 4 : 0);
+        }
+        return w;
+    }();
+    return c;
+}
+bool xl_ok(const void* x, int n_in, int ncols, std::size_t& sm) {
+    sm = std::size_t(ncols) * (n_in / Q8K) * sizeof(Q81Block);
+    return (reinterpret_cast<std::uintptr_t>(x) & 15) == 0 && (n_in / Q8K * 9) % 4 == 0 && sm <= 32768;
+}
+
+template<typename F, int NCOLS, int R>
+void wave_launch_r(const typename F::Block* w, const Q81Block* x, float* y, int n_in, int n_out, cudaStream_t s,
+                   std::size_t xl_bytes) {
+    const unsigned blocks = unsigned((std::size_t(n_out) + 4 * R - 1) / (4 * R));
+    if constexpr (HasM24<F>::value) {
+        if (mul24_on()) {
+            if (xl_bytes) native_mmvq_wave_kernel<Mul24<F>, NCOLS, R, true><<<blocks, 256, xl_bytes, s>>>(w, x, y, n_in, n_out);
+            else native_mmvq_wave_kernel<Mul24<F>, NCOLS, R><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
+            return;
+        }
+    }
+    if (xl_bytes) native_mmvq_wave_kernel<F, NCOLS, R, true><<<blocks, 256, xl_bytes, s>>>(w, x, y, n_in, n_out);
+    else native_mmvq_wave_kernel<F, NCOLS, R><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
+}
+
 template<typename F, int NCOLS>
 void wave_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    constexpr int R = 1;
-    const unsigned blocks = unsigned((std::size_t(n_out) + 4 * R - 1) / (4 * R));
-    native_mmvq_wave_kernel<F, NCOLS, R><<<blocks, 256, 0, s>>>(w, x, y, n_in, n_out);
+    const WaveLds c = wave_lds();
+    std::size_t sm = 0;
+    const bool x4 = std::is_same_v<F, Q6KTraits> && NCOLS <= c.q6_t;
+    const bool ok = (x4 || NCOLS <= c.xl_t) && xl_ok(x, n_in, NCOLS, sm);
+    if constexpr (std::is_same_v<F, Q6KTraits>) {
+        if (x4 && ok) {
+            const unsigned blocks4 = unsigned((std::size_t(n_out) + 15) / 16);
+            if (mul24_on()) q6k_wave4_kernel<NCOLS, true><<<blocks4, 256, sm, s>>>(w, x, y, n_in, n_out);
+            else q6k_wave4_kernel<NCOLS, false><<<blocks4, 256, sm, s>>>(w, x, y, n_in, n_out);
+            return;
+        }
+    }
+    const std::size_t xl_bytes = (ok && NCOLS <= c.xl_t) ? sm : 0;
+    if constexpr (std::is_same_v<F, Q6KTraits> && NCOLS >= 2) {
+        if (n_out >= 10240 && q6k_r4_on()) { wave_launch_r<F, NCOLS, 4>(w, x, y, n_in, n_out, s, xl_bytes); return; }
+    }
+    switch (wave_rows()) {
+        case 2: wave_launch_r<F, NCOLS, 2>(w, x, y, n_in, n_out, s, xl_bytes); break;
+        case 4: wave_launch_r<F, NCOLS, 4>(w, x, y, n_in, n_out, s, xl_bytes); break;
+        default: wave_launch_r<F, NCOLS, 1>(w, x, y, n_in, n_out, s, xl_bytes); break;
+    }
 }
+// ---- steddyman/Strata gfx906 dense GEMV kernels (ca498662, tools/gfx906 + docs/GFX906_KERNEL_PLAN.md; hand port).
+// STRATA_G906_DENSE (default off): 1 / all = Q6_K, Q4_K, Q5_K, IQ4_XS; else a comma list of q6k, q4k, q5k, iq4xs.
+// Taken by SHAPE only (rows of <= STRATA_G906_MAX_IN inputs, default 4096: the 2560-input projections, heads and
+// shared-expert gate/up), never by column count, so a column's sums do not depend on how many verify tokens ride
+// along.  The 6144-input matrices (ssm_out, attn_output, QSA out) keep our wave / iacc kernels, which win there at
+// T 3-4 (record 20261111-steddyman-kernel-bench).  Rounding-only vs the wave / iacc layouts (no input is quantized
+// further).  Ahead of STRATA_MMVQ_IACC and STRATA_MMVQ_Q6X4 for the shapes it takes.
+template<int CTRL, int ROW_MASK>
+__device__ __forceinline__ float g906_dpp(float v) {
+    return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), CTRL, ROW_MASK, 0xf, false));
+}
+// The sum over each LPR-lane group of a wavefront (LPR = 4 .. 64), in lane LPR - 1 of the group (4 to 16: in every
+// lane of it).  The same DPP steps as g906_wave_sum_dpp, stopped at the group's width.
+template<int LPR>
+__device__ __forceinline__ float g906_group_sum_dpp(float v) {
+    static_assert(LPR == 4 || LPR == 8 || LPR == 16 || LPR == 32 || LPR == 64, "a power-of-two group of 4..64 lanes");
+    v += g906_dpp<0xb1, 0xf>(v);
+    v += g906_dpp<0x4e, 0xf>(v);
+    if constexpr (LPR >= 8) v += g906_dpp<0x141, 0xf>(v);
+    if constexpr (LPR >= 16) v += g906_dpp<0x140, 0xf>(v);
+    if constexpr (LPR >= 32) v += g906_dpp<0x142, 0xa>(v);
+    if constexpr (LPR >= 64) v += g906_dpp<0x143, 0xc>(v);
+    return v;
+}
+// lanes a row for the gfx906 lane-group kernels, from the row's task count alone; STRATA_G906_LPR forces one (the bench)
+inline int g906_lpr(int ntask) {
+    static const int env = [] { const char* e = std::getenv("STRATA_G906_LPR"); return e ? std::atoi(e) : 0; }();
+    if (env == 8 || env == 16 || env == 32 || env == 64) return env;
+    // the widest group that divides the tasks and still gives each lane >= 4 (2560 inputs, 40 tasks: 8 x 5; 6144, 96
+    // tasks: 16 x 6 - 32 x 3 lost at T 3-4 in mmvq_bench, 6144 x 2560 Q6_K T 1-4 28.8/35.9/45.0/52.8 us on the wave
+    // kernel -> 27.7/29.4/36.0/48.6 at 16 lanes)
+    for (int l : {64, 32, 16}) if (ntask % l == 0 && ntask / l >= 4) return l;
+    return 8;
+}
+// The lane-group launch of a gfx906 GEMV kernel (LPR from n_in alone, g906_lpr; LPR-row groups, rows a block doubled
+// from one group's worth while >= 256 blocks remain).  By shape: where one group's worth of rows a block still gives
+// >= 128 blocks (mmvq_bench, T 1-4: Q6_K 10240 x 2560 46/92 -> 44/67 us, Q4_K 6144 x 2560 24/47 -> 19/31, IQ4_XS
+// 12288 x 2560 53/91 -> 44/58, Q5_K 10240 x 2560 43/80 -> 36/52; the 640-row shared-expert matrices, 20 blocks, were
+// slower: 8 -> 13 us).  STRATA_G906_LG=0 never, 1 always.
+inline bool g906_lg(int n_in, int n_out) {
+    static const int env = [] { const char* e = std::getenv("STRATA_G906_LG"); return e ? std::atoi(e) : -1; }();
+    if (env >= 0) return env != 0;
+    return n_out / (256 / g906_lpr(4 * (n_in / 256))) >= 128;
+}
+template<typename B> struct G906LG {
+    using K = void (*)(const B*, const Q81Block*, float*, int, int, int);
+    K k8, k16, k32, k64;
+};
+template<int NCOLS, typename B>
+void g906_lg_launch(const G906LG<B>& ks, const B* w, const Q81Block* x, float* y, int n_in, int n_out, std::size_t lds,
+                    cudaStream_t s) {
+    const int lpr = g906_lpr(4 * (n_in / 256)), gpb = 256 / lpr;
+    static const int rpb_env = [] { const char* e = std::getenv("STRATA_G906_LG_RPB"); return e ? std::atoi(e) : 0; }();
+    int rpb = rpb_env > 0 ? rpb_env : gpb;
+    while (rpb_env <= 0 && rpb < 64 && (n_out + 2 * rpb - 1) / (2 * rpb) >= 256) rpb *= 2;
+    const unsigned nb = unsigned((n_out + rpb - 1) / rpb);
+    const auto k = lpr == 8 ? ks.k8 : lpr == 16 ? ks.k16 : lpr == 32 ? ks.k32 : ks.k64;
+    k<<<nb, 256, lds, s>>>(w, x, y, n_in, n_out, rpb);
+}
+// ---- gfx906 Q6_K (without q6k in STRATA_G906_DENSE: the wave kernel above).  One wavefront per row; a lane takes 64 weights of one
+// block - 16 consecutive l of one 128-value half n: ql[64n + l .. +16], ql[64n + 32 + l .. +16], qh[32n + l .. +16],
+// three 16-byte loads (gfx906 loads 16 bytes from the blocks' 2-byte alignment) - and unpacks them once for all
+// columns.  Per column it reads the four 16-value activation runs (q8_1 blocks 4n + k, values l .. l + 15) and runs
+// four v_dot4 chains.  Every column's sums are computed the same way whatever NCOLS is (multi_exact holds); the order
+// differs from the wave kernel's, so outputs match it to float rounding, not bitwise.
+typedef int g906_v4 __attribute__((ext_vector_type(4), aligned(2)));
+typedef int g906_v4a __attribute__((ext_vector_type(4), aligned(4)));
+template<int NCOLS, int LPR = 64>
+__launch_bounds__(256)
+__global__ void g906_q6k_kernel(const Q6KBlock* __restrict__ w, const Q81Block* __restrict__ xg, float* __restrict__ y,
+                                int n_in, int n_out, int rows_per_block) {
+    // every column's activations go to LDS once per block of rows: read per row and column from L1 instead, their
+    // scattered 16-byte runs kept gfx906's vector memory unit busy while DRAM idled
+    extern __shared__ int g906_xs[];
+    const int x_stride = n_in / Q8K;
+    {
+        const int words = NCOLS * x_stride * int(sizeof(Q81Block) / 4);
+        const int* src = reinterpret_cast<const int*>(xg);
+        for (int i = int(threadIdx.x); i < words; i += 256) g906_xs[i] = src[i];
+    }
+    __syncthreads();
+    const Q81Block* x = reinterpret_cast<const Q81Block*>(g906_xs);
+    // LPR lanes a row (64: one wavefront a row), 256 / LPR rows at a time; every group of a wavefront runs the same
+    // passes (its group sums are wavefront-wide DPP), a group past the block's rows with nothing to load
+    constexpr int GPB = 256 / LPR;
+    const int lane = int(threadIdx.x) % LPR, grp = int(threadIdx.x) / LPR;
+    const int bpr = n_in / 256;
+    const int row_beg = int(blockIdx.x) * rows_per_block;
+    const int row_end = min(n_out, row_beg + rows_per_block);
+    for (int rb = row_beg; rb < row_end; rb += GPB) {
+        const int row = rb + grp;
+        const bool live = row < row_end;
+        float tmp[NCOLS] = {};
+        for (int t = lane; live && t < 4 * bpr; t += LPR) {
+            const int kb = t >> 2, n = (t >> 1) & 1, l0 = (t & 1) * 16;
+            const Q6KBlock* b = w + std::size_t(row) * bpr + kb;
+            const g906_v4 qa = *reinterpret_cast<const g906_v4*>(b->ql + 64 * n + l0);
+            const g906_v4 qb = *reinterpret_cast<const g906_v4*>(b->ql + 64 * n + 32 + l0);
+            const g906_v4 qh = *reinterpret_cast<const g906_v4*>(b->qh + 32 * n + l0);
+            int sc[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) sc[k] = b->scales[8 * n + 2 * k + (t & 1)];
+            const float d = __half2float(b->d);
+            int vi[4][4];   // [k][dword]: the 16 values of run k, as signed bytes q - 32
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int a = qa[i], c = qb[i], h = qh[i];
+                const int v0 = (a & 0x0f0f0f0f) | ((h << 4) & 0x30303030);
+                const int v1 = (c & 0x0f0f0f0f) | ((h << 2) & 0x30303030);
+                const int v2 = ((a >> 4) & 0x0f0f0f0f) | (h & 0x30303030);
+                const int v3 = ((c >> 4) & 0x0f0f0f0f) | ((h >> 2) & 0x30303030);
+                // q - 32 per byte without borrows: q < 64, so (q | 0x80) - 0x20 stays in a byte; ^ 0x80 makes it signed
+                vi[0][i] = ((v0 | int(0x80808080)) - 0x20202020) ^ int(0x80808080);
+                vi[1][i] = ((v1 | int(0x80808080)) - 0x20202020) ^ int(0x80808080);
+                vi[2][i] = ((v2 | int(0x80808080)) - 0x20202020) ^ int(0x80808080);
+                vi[3][i] = ((v3 | int(0x80808080)) - 0x20202020) ^ int(0x80808080);
+            }
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                float sumf = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const Q81Block* xb = x + j * x_stride + kb * 8 + 4 * n + k;
+                    const g906_v4a u = *reinterpret_cast<const g906_v4a*>(xb->qs + l0);
+                    int sacc = STRATA_DP4A(vi[k][0], u[0], 0);
+                    sacc = STRATA_DP4A(vi[k][1], u[1], sacc);
+                    sacc = STRATA_DP4A(vi[k][2], u[2], sacc);
+                    sacc = STRATA_DP4A(vi[k][3], u[3], sacc);
+                    sumf += __low2float(xb->ds) * float(sacc * sc[k]);
+                }
+                tmp[j] += d * sumf;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const float v = g906_group_sum_dpp<LPR>(tmp[j]);
+            if (live && lane == LPR - 1) y[std::size_t(j) * n_out + row] = v;
+        }
+    }
+}
+// ---- gfx906 Q4_K (without q4k in STRATA_G906_DENSE: the wave kernel).  One wavefront per row; a lane takes one 64-value chunk j of
+// a block (sub-blocks 2j and 2j + 1): the block's 16-byte header (dm and the 12 scale bytes; 144-byte blocks are 16-byte
+// aligned in rows of 2560) and its 32 qs bytes in two 16-byte loads.  The activations and each q8_1 block's integer sum
+// (the sumf_m term of vec_dot_q4_K_q8_1_impl_vmmq, computed once here instead of per row) are staged in LDS.  The same
+// expression per sub-block as q4_q8_dot_impl, summed in another order: rounding-level, columns exact across T.
+template<int NCOLS, int LPR = 64>
+__launch_bounds__(256)
+__global__ void g906_q4k_kernel(const Q4KBlock* __restrict__ w, const Q81Block* __restrict__ xg, float* __restrict__ y,
+                                int n_in, int n_out, int rows_per_block) {
+    extern __shared__ int g906_xs4[];
+    const int x_stride = n_in / Q8K;
+    const int words = NCOLS * x_stride * int(sizeof(Q81Block) / 4);
+    int* isum = g906_xs4 + words;                        // NCOLS * x_stride integer sums
+    {
+        const int* src = reinterpret_cast<const int*>(xg);
+        for (int i = int(threadIdx.x); i < words; i += 256) g906_xs4[i] = src[i];
+        for (int b = int(threadIdx.x); b < NCOLS * x_stride; b += 256) {
+            const int* q = reinterpret_cast<const int*>(xg[b].qs);
+            int sacc = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sacc = STRATA_DP4A(0x01010101, q[k], sacc);
+            isum[b] = sacc;
+        }
+    }
+    __syncthreads();
+    const Q81Block* x = reinterpret_cast<const Q81Block*>(g906_xs4);
+    // LPR lanes a row (64: one wavefront a row), 256 / LPR rows at a time; every group of a wavefront runs the same
+    // passes (its group sums are wavefront-wide DPP), a group past the block's rows with nothing to load
+    constexpr int GPB = 256 / LPR;
+    const int lane = int(threadIdx.x) % LPR, grp = int(threadIdx.x) / LPR;
+    const int bpr = n_in / 256;
+    const int row_beg = int(blockIdx.x) * rows_per_block;
+    const int row_end = min(n_out, row_beg + rows_per_block);
+    for (int rb = row_beg; rb < row_end; rb += GPB) {
+        const int row = rb + grp;
+        const bool live = row < row_end;
+        float tmp[NCOLS] = {};
+        for (int t = lane; live && t < 4 * bpr; t += LPR) {
+            const int kb = t >> 2, j = t & 3;
+            const Q4KBlock* b = w + std::size_t(row) * bpr + kb;
+            const g906_v4a hdr = *reinterpret_cast<const g906_v4a*>(b);          // dm, scales[0..11]
+            const g906_v4a q0 = *reinterpret_cast<const g906_v4a*>(b->qs + 32 * j);
+            const g906_v4a q1 = *reinterpret_cast<const g906_v4a*>(b->qs + 32 * j + 16);
+            const float2 dm = __half22float2(__builtin_bit_cast(half2, hdr[0]));
+            // scales[0..3] = hdr[1], [4..7] = hdr[2], [8..11] = hdr[3]; bytes taken with shifts (indexing the
+            // register vector's bytes would put it in scratch memory)
+            const unsigned s0 = unsigned(hdr[1]), s1 = unsigned(hdr[2]), s2 = unsigned(hdr[3]);
+            int sc[2], mn[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int sb = 2 * j + h, k = sb & 3, sh = 8 * k;
+                const unsigned b0 = (s0 >> sh) & 0xffu, b1 = (s1 >> sh) & 0xffu, b2 = (s2 >> sh) & 0xffu;
+                if (sb < 4) { sc[h] = int(b0 & 63u); mn[h] = int(b1 & 63u); }
+                else {
+                    sc[h] = int((b2 & 0x0fu) | ((b0 >> 6) << 4));
+                    mn[h] = int((b2 >> 4) | ((b1 >> 6) << 4));
+                }
+            }
+            const int qv[8] = {q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3]};
+#pragma unroll
+            for (int c = 0; c < NCOLS; ++c) {
+                float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {                  // h = 0: low nibbles (sub-block 2j), 1: high (2j + 1)
+                    const int qb = c * x_stride + kb * 8 + 2 * j + h;
+                    const Q81Block* xb = x + qb;
+                    const g906_v4a u0 = *reinterpret_cast<const g906_v4a*>(xb->qs);
+                    const g906_v4a u1 = *reinterpret_cast<const g906_v4a*>(xb->qs + 16);
+                    int dot = 0;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) dot = STRATA_DP4A((qv[k] >> (4 * h)) & 0x0f0f0f0f, u0[k], dot);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) dot = STRATA_DP4A((qv[4 + k] >> (4 * h)) & 0x0f0f0f0f, u1[k], dot);
+                    const float d8 = __low2float(xb->ds);
+                    sumf_d += d8 * (dot * sc[h]);
+                    sumf_m += d8 * (isum[qb] * mn[h]);
+                }
+                tmp[c] += dm.x * sumf_d - dm.y * sumf_m;
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NCOLS; ++c) {
+            const float v = g906_group_sum_dpp<LPR>(tmp[c]);
+            if (live && lane == LPR - 1) y[std::size_t(c) * n_out + row] = v;
+        }
+    }
+}
+// ---- gfx906 Q5_K (without q5k in STRATA_G906_DENSE: the wave kernel).  g906_q4k_kernel with the fifth bit: a lane task is a 64-value
+// chunk j (sub-blocks 2j, 2j + 1) - the 16-byte header, its 32 qs bytes and all 32 qh bytes (bit 2j + h of qh[l] is
+// value l's fifth bit in sub-block 2j + h), five 16-byte loads; the activations and their q8_1 integer sums in LDS.
+// Per sub-block q5_q8_dot_impl's integers; float sums in another order (rounding-level), the same for every NCOLS.
+template<int NCOLS, int LPR = 64>
+__launch_bounds__(256)
+__global__ void g906_q5k_kernel(const Q5KBlock* __restrict__ w, const Q81Block* __restrict__ xg, float* __restrict__ y,
+                                int n_in, int n_out, int rows_per_block) {
+    extern __shared__ int g906_xs5[];
+    const int x_stride = n_in / Q8K;
+    const int words = NCOLS * x_stride * int(sizeof(Q81Block) / 4);
+    int* isum = g906_xs5 + words;
+    {
+        const int* src = reinterpret_cast<const int*>(xg);
+        for (int i = int(threadIdx.x); i < words; i += 256) g906_xs5[i] = src[i];
+        for (int b = int(threadIdx.x); b < NCOLS * x_stride; b += 256) {
+            const int* q = reinterpret_cast<const int*>(xg[b].qs);
+            int sacc = 0;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) sacc = STRATA_DP4A(0x01010101, q[k], sacc);
+            isum[b] = sacc;
+        }
+    }
+    __syncthreads();
+    const Q81Block* x = reinterpret_cast<const Q81Block*>(g906_xs5);
+    constexpr int GPB = 256 / LPR;
+    const int lane = int(threadIdx.x) % LPR, grp = int(threadIdx.x) / LPR;
+    const int bpr = n_in / 256;
+    const int row_beg = int(blockIdx.x) * rows_per_block;
+    const int row_end = min(n_out, row_beg + rows_per_block);
+    for (int rb = row_beg; rb < row_end; rb += GPB) {
+        const int row = rb + grp;
+        const bool live = row < row_end;
+        float tmp[NCOLS] = {};
+        for (int t = lane; live && t < 4 * bpr; t += LPR) {
+            const int kb = t >> 2, j = t & 3;
+            const Q5KBlock* b = w + std::size_t(row) * bpr + kb;
+            const g906_v4a hdr = *reinterpret_cast<const g906_v4a*>(b);
+            const g906_v4a q0 = *reinterpret_cast<const g906_v4a*>(b->qs + 32 * j);
+            const g906_v4a q1 = *reinterpret_cast<const g906_v4a*>(b->qs + 32 * j + 16);
+            const g906_v4a h0 = *reinterpret_cast<const g906_v4a*>(b->qh);
+            const g906_v4a h1 = *reinterpret_cast<const g906_v4a*>(b->qh + 16);
+            const float2 dm = __half22float2(__builtin_bit_cast(half2, hdr[0]));
+            const unsigned s0 = unsigned(hdr[1]), s1 = unsigned(hdr[2]), s2 = unsigned(hdr[3]);
+            int sc[2], mn[2];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int sb = 2 * j + h, k = sb & 3, sh = 8 * k;
+                const unsigned b0 = (s0 >> sh) & 0xffu, b1 = (s1 >> sh) & 0xffu, b2 = (s2 >> sh) & 0xffu;
+                if (sb < 4) { sc[h] = int(b0 & 63u); mn[h] = int(b1 & 63u); }
+                else {
+                    sc[h] = int((b2 & 0x0fu) | ((b0 >> 6) << 4));
+                    mn[h] = int((b2 >> 4) | ((b1 >> 6) << 4));
+                }
+            }
+            const int qv[8] = {q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3]};
+            const int hv[8] = {h0[0], h0[1], h0[2], h0[3], h1[0], h1[1], h1[2], h1[3]};
+            int v5[2][8];
+#pragma unroll
+            for (int h = 0; h < 2; ++h)
+#pragma unroll
+                for (int k = 0; k < 8; ++k)
+                    v5[h][k] = ((qv[k] >> (4 * h)) & 0x0f0f0f0f) | (((hv[k] >> (2 * j + h)) << 4) & 0x10101010);
+#pragma unroll
+            for (int c = 0; c < NCOLS; ++c) {
+                float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int qb = c * x_stride + kb * 8 + 2 * j + h;
+                    const Q81Block* xb = x + qb;
+                    const g906_v4a u0 = *reinterpret_cast<const g906_v4a*>(xb->qs);
+                    const g906_v4a u1 = *reinterpret_cast<const g906_v4a*>(xb->qs + 16);
+                    int dot = 0;
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) dot = STRATA_DP4A(v5[h][k], u0[k], dot);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) dot = STRATA_DP4A(v5[h][4 + k], u1[k], dot);
+                    const float d8 = __low2float(xb->ds);
+                    sumf_d += d8 * (dot * sc[h]);
+                    sumf_m += d8 * (isum[qb] * mn[h]);
+                }
+                tmp[c] += dm.x * sumf_d - dm.y * sumf_m;
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NCOLS; ++c) {
+            const float v = g906_group_sum_dpp<LPR>(tmp[c]);
+            if (live && lane == LPR - 1) y[std::size_t(c) * n_out + row] = v;
+        }
+    }
+}
+// ---- gfx906 IQ4_XS (without iq4xs in STRATA_G906_DENSE: the wave kernel).  As g906_q4k_kernel: a lane takes two 32-value sub-blocks
+// (2p, 2p + 1) of a block - its 8-byte header and 32 qs bytes in two 16-byte loads - and looks them up in the IQ4 table
+// once for every column; activations staged in LDS.  Per sub-block the integer dot is IQ4XSTraits::apply's, in its order.
+typedef int g906_v2a __attribute__((ext_vector_type(2), aligned(4)));
+template<int NCOLS, int LPR = 64>
+__launch_bounds__(256)
+__global__ void g906_iq4xs_kernel(const IQ4XSBlock* __restrict__ w, const Q81Block* __restrict__ xg, float* __restrict__ y,
+                                  int n_in, int n_out, int rows_per_block) {
+    extern __shared__ int g906_xsx[];
+    const int x_stride = n_in / Q8K;
+    {
+        const int words = NCOLS * x_stride * int(sizeof(Q81Block) / 4);
+        const int* src = reinterpret_cast<const int*>(xg);
+        for (int i = int(threadIdx.x); i < words; i += 256) g906_xsx[i] = src[i];
+    }
+    __syncthreads();
+    const Q81Block* x = reinterpret_cast<const Q81Block*>(g906_xsx);
+    // LPR lanes a row (64: one wavefront a row), 256 / LPR rows at a time; every group of a wavefront runs the same
+    // passes (its group sums are wavefront-wide DPP), a group past the block's rows with nothing to load
+    constexpr int GPB = 256 / LPR;
+    const int lane = int(threadIdx.x) % LPR, grp = int(threadIdx.x) / LPR;
+    const int bpr = n_in / 256;
+    const int row_beg = int(blockIdx.x) * rows_per_block;
+    const int row_end = min(n_out, row_beg + rows_per_block);
+    for (int rb = row_beg; rb < row_end; rb += GPB) {
+        const int row = rb + grp;
+        const bool live = row < row_end;
+        float tmp[NCOLS] = {};
+        for (int t = lane; live && t < 4 * bpr; t += LPR) {
+            const int kb = t >> 2, pp = t & 3;
+            const IQ4XSBlock* b = w + std::size_t(row) * bpr + kb;
+            const g906_v2a hdr = *reinterpret_cast<const g906_v2a*>(b);         // d | scales_h << 16, scales_l[0..3]
+            const g906_v4 q0 = *reinterpret_cast<const g906_v4*>(b->qs + 32 * pp);
+            const g906_v4 q1 = *reinterpret_cast<const g906_v4*>(b->qs + 32 * pp + 16);
+            const float dw = __half2float(__builtin_bit_cast(half, (unsigned short) (unsigned(hdr[0]) & 0xffffu)));
+            const unsigned sh = unsigned(hdr[0]) >> 16, sl = (unsigned(hdr[1]) >> (8 * pp)) & 0xffu;
+            int ls[2];
+            int2 v[2][4];
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int ib = 2 * pp + h;
+                ls[h] = int(((sl >> (4 * h)) & 0x0fu) | (((sh >> (2 * ib)) & 0x03u) << 4)) - 32;
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { v[0][j] = iq4_table_lookup(q0[j]); v[1][j] = iq4_table_lookup(q1[j]); }
+#pragma unroll
+            for (int c = 0; c < NCOLS; ++c) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const Q81Block* xb = x + c * x_stride + kb * 8 + 2 * pp + h;
+                    const g906_v4a ua = *reinterpret_cast<const g906_v4a*>(xb->qs);
+                    const g906_v4a ub = *reinterpret_cast<const g906_v4a*>(xb->qs + 16);
+                    int sumi = 0;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        sumi = STRATA_DP4A(v[h][j].x, ua[j], sumi);
+                        sumi = STRATA_DP4A(v[h][j].y, ub[j], sumi);
+                    }
+                    sumi *= ls[h];
+                    tmp[c] += (dw * __low2float(xb->ds)) * sumi;
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NCOLS; ++c) {
+            const float v2 = g906_group_sum_dpp<LPR>(tmp[c]);
+            if (live && lane == LPR - 1) y[std::size_t(c) * n_out + row] = v2;
+        }
+    }
+}
+int g906_dense_mask() {
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_G906_DENSE");
+        if (!v || !*v) return g906_fast_ro_on() ? 15 : 0;
+        if (std::string(v) == "0") return 0;
+        const std::string s(v);
+        if (s == "1" || s == "all" || s == "15") return 15;
+        return (s.find("q6k") != std::string::npos ? 1 : 0) |
+               (s.find("q4k") != std::string::npos ? 2 : 0) |
+               (s.find("q5k") != std::string::npos ? 4 : 0) |
+               (s.find("iq4xs") != std::string::npos ? 8 : 0);
+    }();
+    return m;
+}
+inline int g906_max_in() {
+    static const int v = [] { const char* e = std::getenv("STRATA_G906_MAX_IN"); return e && std::atoi(e) > 0 ? std::atoi(e) : 4096; }();
+    return v;
+}
+template<typename B> int g906_rpb_default(int n_out) { const int r = (n_out / 256) & ~3; return r < 4 ? 4 : r > 64 ? 64 : r; }
+template<int NCOLS, typename F>
+void g906_launch_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
+    const auto* w = static_cast<const typename F::Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    using B = typename F::Block;
+    if constexpr (std::is_same_v<F, Q6KTraits>) {
+        const std::size_t lds = std::size_t(NCOLS) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
+        if (g906_lg(n_in, n_out)) { g906_lg_launch<NCOLS>(G906LG<B>{g906_q6k_kernel<NCOLS, 8>, g906_q6k_kernel<NCOLS, 16>, g906_q6k_kernel<NCOLS, 32>, g906_q6k_kernel<NCOLS, 64>}, w, x, y, n_in, n_out, lds, s); return; }
+        static const int rpb_env = [] { const char* e = std::getenv("STRATA_G906_RPB"); return e ? std::atoi(e) : 0; }();
+        const int rpb = rpb_env > 0 ? rpb_env : g906_rpb_default<B>(n_out);
+        g906_q6k_kernel<NCOLS><<<unsigned((n_out + rpb - 1) / rpb), 256, lds, s>>>(w, x, y, n_in, n_out, rpb);
+    } else if constexpr (std::is_same_v<F, Q4KTraits>) {
+        const std::size_t lds = std::size_t(NCOLS) * std::size_t(n_in / Q8K) * (sizeof(Q81Block) + 4);
+        if (g906_lg(n_in, n_out)) { g906_lg_launch<NCOLS>(G906LG<B>{g906_q4k_kernel<NCOLS, 8>, g906_q4k_kernel<NCOLS, 16>, g906_q4k_kernel<NCOLS, 32>, g906_q4k_kernel<NCOLS, 64>}, w, x, y, n_in, n_out, lds, s); return; }
+        static const int rpb_env = [] { const char* e = std::getenv("STRATA_G906_Q4K_RPB"); return e ? std::atoi(e) : 0; }();
+        const int rpb = rpb_env > 0 ? rpb_env : g906_rpb_default<B>(n_out);
+        g906_q4k_kernel<NCOLS><<<unsigned((n_out + rpb - 1) / rpb), 256, lds, s>>>(w, x, y, n_in, n_out, rpb);
+    } else if constexpr (std::is_same_v<F, Q5KTraits>) {
+        const std::size_t lds = std::size_t(NCOLS) * std::size_t(n_in / Q8K) * (sizeof(Q81Block) + 4);
+        if (g906_lg(n_in, n_out)) { g906_lg_launch<NCOLS>(G906LG<B>{g906_q5k_kernel<NCOLS, 8>, g906_q5k_kernel<NCOLS, 16>, g906_q5k_kernel<NCOLS, 32>, g906_q5k_kernel<NCOLS, 64>}, w, x, y, n_in, n_out, lds, s); return; }
+        const int rpb = g906_rpb_default<B>(n_out);
+        g906_q5k_kernel<NCOLS><<<unsigned((n_out + rpb - 1) / rpb), 256, lds, s>>>(w, x, y, n_in, n_out, rpb);
+    } else if constexpr (std::is_same_v<F, IQ4XSTraits>) {
+        const std::size_t lds = std::size_t(NCOLS) * std::size_t(n_in / Q8K) * sizeof(Q81Block);
+        if (g906_lg(n_in, n_out)) { g906_lg_launch<NCOLS>(G906LG<B>{g906_iq4xs_kernel<NCOLS, 8>, g906_iq4xs_kernel<NCOLS, 16>, g906_iq4xs_kernel<NCOLS, 32>, g906_iq4xs_kernel<NCOLS, 64>}, w, x, y, n_in, n_out, lds, s); return; }
+        const int rpb = g906_rpb_default<B>(n_out);
+        g906_iq4xs_kernel<NCOLS><<<unsigned((n_out + rpb - 1) / rpb), 256, lds, s>>>(w, x, y, n_in, n_out, rpb);
+    }
+}
+// true when a gfx906 dense kernel took the call: its format is switched on and the SHAPE qualifies (n_in only)
+template<typename F>
+bool g906_try(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+    int bit = 0;
+    if constexpr (std::is_same_v<F, Q6KTraits>) bit = 1;
+    else if constexpr (std::is_same_v<F, Q4KTraits>) bit = 2;
+    else if constexpr (std::is_same_v<F, Q5KTraits>) bit = 4;
+    else if constexpr (std::is_same_v<F, IQ4XSTraits>) bit = 8;
+    if (bit == 0 || !(g906_dense_mask() & bit) || n_in > g906_max_in() || n_in % 256 != 0 || ncols < 1 || ncols > 8) return false;
+    // Q6_K / Q4_K: not the 640-row shared-expert gate/up (20 blocks; slower than ours at T >= 2-3 in mmvq_bench,
+    // run 20261111-steddyman-port); IQ4_XS keeps them (faster there too).  STRATA_G906_MIN_OUT, default 1024 rows.
+    static const int min_out = [] { const char* e = std::getenv("STRATA_G906_MIN_OUT"); return e ? std::atoi(e) : 1024; }();
+    if ((bit == 1 || bit == 2) && n_out < min_out) return false;
+    switch (ncols) {
+        case 1: g906_launch_n<1, F>(w, x, y, n_in, n_out, s); break;
+        case 2: g906_launch_n<2, F>(w, x, y, n_in, n_out, s); break;
+        case 3: g906_launch_n<3, F>(w, x, y, n_in, n_out, s); break;
+        case 4: g906_launch_n<4, F>(w, x, y, n_in, n_out, s); break;
+        case 5: g906_launch_n<5, F>(w, x, y, n_in, n_out, s); break;
+        case 6: g906_launch_n<6, F>(w, x, y, n_in, n_out, s); break;
+        case 7: g906_launch_n<7, F>(w, x, y, n_in, n_out, s); break;
+        default: g906_launch_n<8, F>(w, x, y, n_in, n_out, s); break;
+    }
+    return true;
+}
+
+// ---- exp/iacc STRATA_MMVQ_IACC (default off): a second wave64 layout for the K-quant matrix-vector products that keeps
+// each Q8_1 block's integer dot product whole.  The wave kernel above gives a lane 8 elements of a block row (two
+// 4-element dp4a runs that fall in two different Q8_1 blocks), so every column pays, per 8 elements, 2 dot*scale
+// multiplies, 2 int->float converts and 3 FMAs.  Here 16 lanes take one super-block and a lane takes 16 consecutive
+// elements of ONE Q8_1 block (one sub-block scale for Q6_K: 16 elements share it; one sub-block scale + min for Q4_K/Q5_K),
+// so a column costs 4 dp4a + 1 convert + 1-2 multiplies/FMAs per 16 elements.  The per-row scale goes in once per row
+// (d * sc as a float: an fp16 times an int8/6-bit integer is exact in fp32).  The rows of a wavefront share each lane's
+// activation loads (R = STRATA_MMVQ_IACC_ROWS, default 4 rows when n_out >= 4096, else 2).
+// Rounding: the integer part is exact (|sum| <= 16 * 32 * 127 = 65024 for Q6_K, < 2^24, so its float is exact); the
+// float sums are grouped differently from the wave kernel (one rounding per 16 elements instead of ~2 per 4), so the
+// bits change but not the precision: no input is quantized further.  Every column still has the same code whatever
+// ncols is.  Values: 1 / all = Q6_K, Q4_K, Q5_K; else a comma list of q6k, q4k, q5k.
+int g_iacc = -1;   // native_mmvq_set_iacc (tests, benchmarks); -1 = STRATA_MMVQ_IACC
+int g_iacc_rows = 0;
+int iacc_mask() {
+    if (g_iacc >= 0) return g_iacc;
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_MMVQ_IACC");
+        if (!v || !*v) return g906_fast_ro_on() ? 7 : 0;
+        if (std::string(v) == "0") return 0;
+        const std::string s(v);
+        if (s == "1" || s == "all" || s == "7") return 7;
+        return (s.find("q6k") != std::string::npos ? 1 : 0) |
+               (s.find("q4k") != std::string::npos ? 2 : 0) |
+               (s.find("q5k") != std::string::npos ? 4 : 0);
+    }();
+    return m;
+}
+int iacc_rows(int n_out) {   // default: 4 rows a wavefront on the big projections, 2 on the small (640-row) ones
+    if (g_iacc_rows > 0) return g_iacc_rows;
+    static const int r = [] {
+        const char* v = std::getenv("STRATA_MMVQ_IACC_ROWS");
+        const int n = v ? std::atoi(v) : 0;
+        return n == 1 || n == 2 || n == 4 ? n : 0;
+    }();
+    return r > 0 ? r : (n_out >= 4096 ? 4 : 2);
+}
+__device__ __forceinline__ int iacc_ld32(const uint8_t* p) {   // 2-byte aligned (the 210-byte Q6_K blocks)
+    const uint16_t* h = reinterpret_cast<const uint16_t*>(p);
+    return int(h[0]) | (int(h[1]) << 16);
+}
+// x - 32 for bytes of x in [0, 63] (Q6_K's 6-bit codes): no byte carries, the same int8 bytes as __vsubss4(x, 0x20202020)
+__device__ __forceinline__ int iacc_sub32(int x) { return (x + 0x60606060) ^ 0x80808080; }
+
+// Lane layout: K ints (4K elements) of ONE Q8_1 block per lane, LPB = 64 / K lanes a super-block, K super-blocks a
+// wavefront iteration.  K = 4 (16 lanes a block) by default; STRATA_MMVQ_IACC_K=2 (32 lanes a block, 100% of the
+// lanes on a 10-block row instead of 83%) was slower on every shape measured.  Lane sub = lane % LPB: Q8_1 block b8 = sub / (8 / K), part lq = sub % (8 / K).
+// Each type splits a row's work into fetch (loads only, so a lane's loads for all rows and columns are in flight
+// together) and decode (the integer weights and the per-row float scales a = d * sc, b = dmin * m).
+struct IaccLane { unsigned o0, o1, o2; int s0, s1; unsigned xq, xd; };
+template<int K> struct IaccRaw6 { int a[K], b[K]; int s, d; };
+template<int K>
+struct IaccQ6K {
+    static constexpr int MASK = 1;   // STRATA_MMVQ_IACC / IACC_XLDS bit
+    static constexpr unsigned BYTES = 210;
+    static constexpr bool SUMU = false;
+    using Raw = IaccRaw6<K>;
+    __device__ static IaccLane lane(int sub) {
+        const int b8 = sub / (8 / K), lq = sub % (8 / K), l0 = 4 * K * lq, h = b8 >> 2, q = b8 & 3;
+        IaccLane l;
+        l.o0 = unsigned(64 * h + 32 * (q & 1) + l0);        // ql
+        l.o1 = unsigned(128 + 32 * h + l0);                 // qh
+        l.o2 = unsigned(192 + 8 * h + 2 * q + (l0 >> 4));   // the 16-element sub-block's scale
+        l.s0 = 4 * (q >> 1);                                // nibble
+        l.s1 = 2 * q;                                       // qh pair
+        l.xd = unsigned(36 * b8);
+        l.xq = l.xd + unsigned(4 + l0);
+        return l;
+    }
+    __device__ static void fetch(const uint8_t* __restrict__ wr, unsigned wo, const IaccLane& l, Raw& r) {
+        const uint8_t* pl = wr + (wo + l.o0);
+        const uint8_t* ph = wr + (wo + l.o1);
+#pragma unroll
+        for (int k = 0; k < K; ++k) { r.a[k] = iacc_ld32(pl + 4 * k); r.b[k] = iacc_ld32(ph + 4 * k); }
+        r.s = *reinterpret_cast<const int8_t*>(wr + (wo + l.o2));
+        r.d = *reinterpret_cast<const uint16_t*>(wr + wo + 208);
+    }
+    __device__ static void decode(const Raw& r, const IaccLane& l, int (&v)[K], float& a, float& b) {
+#pragma unroll
+        for (int k = 0; k < K; ++k)
+            v[k] = iacc_sub32(((r.a[k] >> l.s0) & 0x0f0f0f0f) | (((r.b[k] >> l.s1) << 4) & 0x30303030));
+        a = __half2float(__ushort_as_half((unsigned short) r.d)) * float(r.s);
+        b = 0.0f;
+    }
+};
+// Q4_K / Q5_K: sub-block s = b8 has a 6-bit scale and min (get_scale_min_k4); y = d*sc*q - dmin*m per element, so a
+// column also needs its integer activation sum over the lane's elements (dp4a by ones, once per column, shared by the
+// rows).  The 12 scale bytes are fetched as 3 dwords; s, s + 4 and s - 4 (s >= 4) are picked out in decode.
+__device__ __forceinline__ void iacc_scale_min(const int (&w3)[3], int s, int& d, int& m) {
+    auto byte = [&](int i) {   // selects, not an indexed (scratch) array: i is per lane
+        const int wd = i < 4 ? w3[0] : (i < 8 ? w3[1] : w3[2]);
+        return (wd >> (8 * (i & 3))) & 0xff;
+    };
+    const int bs = byte(s), bs4 = byte(s + 4), bsm4 = byte(s >= 4 ? s - 4 : s);
+    if (s < 4) { d = bs & 63; m = bs4 & 63; }
+    else { d = (bs4 & 0xf) | ((bsm4 >> 6) << 4); m = (bs4 >> 4) | ((bs >> 6) << 4); }
+}
+template<int K> struct IaccRawK { int a[K], b[K]; int sc[3]; int dm; };
+template<bool Q5, int K>
+struct IaccQ45K {
+    static constexpr int MASK = Q5 ? 4 : 2;   // STRATA_MMVQ_IACC / IACC_XLDS bit
+    static constexpr unsigned BYTES = Q5 ? 176 : 144;
+    static constexpr bool SUMU = true;
+    using Raw = IaccRawK<K>;
+    __device__ static IaccLane lane(int sub) {
+        const int s = sub / (8 / K), lq = sub % (8 / K), l0 = 4 * K * lq;
+        IaccLane l;
+        l.o0 = unsigned((Q5 ? 48 : 16) + 32 * (s >> 1) + l0);   // qs
+        l.o1 = unsigned(16 + l0);                               // qh (Q5_K)
+        l.o2 = 0;
+        l.s0 = 4 * (s & 1);
+        l.s1 = s;
+        l.xd = unsigned(36 * s);
+        l.xq = l.xd + unsigned(4 + l0);
+        return l;
+    }
+    __device__ static void fetch(const uint8_t* __restrict__ wr, unsigned wo, const IaccLane& l, Raw& r) {
+        const uint8_t* pl = wr + (wo + l.o0);
+        const uint8_t* b = wr + wo;
+#pragma unroll
+        for (int k = 0; k < K; ++k) r.a[k] = *reinterpret_cast<const int*>(pl + 4 * k);
+        if constexpr (Q5) {
+            const uint8_t* ph = wr + (wo + l.o1);
+#pragma unroll
+            for (int k = 0; k < K; ++k) r.b[k] = *reinterpret_cast<const int*>(ph + 4 * k);
+        }
+        r.dm = *reinterpret_cast<const int*>(b);
+#pragma unroll
+        for (int k = 0; k < 3; ++k) r.sc[k] = *reinterpret_cast<const int*>(b + 4 + 4 * k);
+    }
+    __device__ static void decode(const Raw& r, const IaccLane& l, int (&v)[K], float& a, float& b) {
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+            if constexpr (Q5) v[k] = ((r.a[k] >> l.s0) & 0x0f0f0f0f) | (((r.b[k] >> l.s1) << 4) & 0x10101010);
+            else v[k] = (r.a[k] >> l.s0) & 0x0f0f0f0f;
+        }
+        int sc, m;
+        iacc_scale_min(r.sc, l.s1, sc, m);
+        const float2 dm = __half22float2(__builtin_bit_cast(half2, r.dm));
+        a = dm.x * float(sc);
+        b = dm.y * float(m);
+    }
+};
+template<int K> using IaccQ4K = IaccQ45K<false, K>;
+template<int K> using IaccQ5K = IaccQ45K<true, K>;
+template<template<int> class P, int K, int NCOLS, int R, bool GUARD>
+__device__ __forceinline__ void iacc_rows_dot(const uint8_t* __restrict__ w, const Q81Block* __restrict__ x,
+                                              float (&acc)[NCOLS][R], int row0, int n_out, int bpr, int x_stride,
+                                              int lane) {
+    using PK = P<K>;
+    constexpr int LPB = 64 / K;
+    const IaccLane l = PK::lane(lane % LPB);
+    const std::size_t row_bytes = std::size_t(bpr) * PK::BYTES;
+    unsigned wo = unsigned(lane / LPB) * PK::BYTES;
+    unsigned xo = unsigned(lane / LPB) * (8u * 36u);
+    for (int kbx = lane / LPB; kbx < bpr; kbx += K, wo += K * PK::BYTES, xo += K * 8 * 36) {
+        typename PK::Raw raw[R];
+#pragma unroll
+        for (int i = 0; i < R; ++i)
+            if (!GUARD || row0 + i < n_out) PK::fetch(w + std::size_t(row0 + i) * row_bytes, wo, l, raw[i]);
+        int u[NCOLS][K];
+        int dx[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            const uint8_t* xc = reinterpret_cast<const uint8_t*>(x + std::size_t(j) * x_stride);
+            const int* q = reinterpret_cast<const int*>(xc + (xo + l.xq));
+#pragma unroll
+            for (int k = 0; k < K; ++k) u[j][k] = q[k];
+            dx[j] = *reinterpret_cast<const uint16_t*>(xc + (xo + l.xd));
+        }
+        // every load of the iteration is issued before any of them is used (the scheduler otherwise sinks each load to
+        // its first use at high occupancy, and a lane's few iterations then wait on memory one load at a time)
+        __builtin_amdgcn_sched_barrier(0);
+        float d8[NCOLS], d8s[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            d8[j] = __half2float(__ushort_as_half((unsigned short) dx[j]));
+            if constexpr (PK::SUMU) {
+                int s = 0;
+#pragma unroll
+                for (int k = 0; k < K; ++k) s = STRATA_DP4A(u[j][k], 0x01010101, s);
+                d8s[j] = d8[j] * float(s);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            if (!GUARD || row0 + i < n_out) {
+                int v[K];
+                float a, b;
+                PK::decode(raw[i], l, v, a, b);
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    int ia = 0;
+#pragma unroll
+                    for (int k = 0; k < K; ++k) ia = STRATA_DP4A(v[k], u[j][k], ia);
+                    acc[j][i] = fmaf(d8[j] * a, float(ia), acc[j][i]);
+                    if constexpr (PK::SUMU) acc[j][i] = fmaf(-b, d8s[j], acc[j][i]);
+                }
+            }
+        }
+    }
+}
+template<int CTRL, int ROW_MASK>
+__device__ __forceinline__ float iacc_dpp(float v) {
+    return __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), CTRL, ROW_MASK, 0xf, false));
+}
+// the 64-lane sum with DPP adds (no LDS round trips; these waves live only a few k iterations, so the 6 dependent
+// ds_bpermute steps of a butterfly per output were a large share of their time); the total lands in lane 63
+__device__ __forceinline__ float iacc_wave_sum(float v) {
+    v += iacc_dpp<0xb1, 0xf>(v);    // quad_perm [1,0,3,2]
+    v += iacc_dpp<0x4e, 0xf>(v);    // quad_perm [2,3,0,1]: quad sums
+    v += iacc_dpp<0x141, 0xf>(v);   // row_half_mirror: 8-lane sums
+    v += iacc_dpp<0x140, 0xf>(v);   // row_mirror: 16-lane (row) sums
+    v += iacc_dpp<0x142, 0xa>(v);   // row_bcast15: rows 1, 3 += rows 0, 2
+    v += iacc_dpp<0x143, 0xc>(v);   // row_bcast31: rows 2, 3 += lane 31 -> lane 63 holds the total
+    return v;
+}
+// XL (STRATA_MMVQ_IACC_XLDS=1, #5033's activation staging applied to this layout): the NCOLS activation rows copied
+// into shared memory first; the same values, so the same sums.
+template<template<int> class P, int K, int NCOLS, int R, bool XL = false>
+__launch_bounds__(256)
+__global__ void native_mmvq_iacc_kernel(const uint8_t* __restrict__ w, const Q81Block* __restrict__ xg,
+                                        float* __restrict__ y, int n_in, int n_out) {
+    const int x_stride = n_in / Q8K;
+    const Q81Block* __restrict__ x = xg;
+    if constexpr (XL) {
+        extern __shared__ int4 s_iacc_x4[];
+        const int4* src = reinterpret_cast<const int4*>(xg);
+        for (int i = int(threadIdx.x), n4 = NCOLS * x_stride * 9 / 4; i < n4; i += int(blockDim.x)) s_iacc_x4[i] = src[i];
+        __syncthreads();
+        x = reinterpret_cast<const Q81Block*>(s_iacc_x4);
+    }
+    const int lane = int(threadIdx.x) & 63;
+    const int wave = __builtin_amdgcn_readfirstlane(int(threadIdx.x) >> 6);
+    const int row0 = (int(blockIdx.x) * 4 + wave) * R;
+    if (row0 >= n_out) return;
+    const int bpr = n_in / QK;
+    float acc[NCOLS][R] = {};
+    if (row0 + R <= n_out) iacc_rows_dot<P, K, NCOLS, R, false>(w, x, acc, row0, n_out, bpr, x_stride, lane);
+    else iacc_rows_dot<P, K, NCOLS, R, true>(w, x, acc, row0, n_out, bpr, x_stride, lane);
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            const float v = iacc_wave_sum(acc[j][i]);
+            if (lane == 63 && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = v;
+        }
+}
+int g_iacc_k = 0;
+int iacc_k(int bpr) {
+    if (g_iacc_k == 2 || g_iacc_k == 4) return g_iacc_k;
+    static const int forced = [] { const char* v = std::getenv("STRATA_MMVQ_IACC_K"); return v ? std::atoi(v) : 0; }();
+    if (forced == 2 || forced == 4) return forced;
+    (void) bpr;
+    return 4;   // K = 2 measured slower everywhere once the reduction went to DPP, even at 10 blocks a row
+}
+template<template<int> class P, int K, int NCOLS, int R>
+void iacc_launch_r(const void* w, const void* x, float* y, int n_in, int n_out, cudaStream_t s) {
+    const unsigned blocks = unsigned((std::size_t(n_out) + 4 * R - 1) / (4 * R));
+    std::size_t sm = 0;
+    if ((wave_lds().iacc & P<K>::MASK) && xl_ok(x, n_in, NCOLS, sm))
+        native_mmvq_iacc_kernel<P, K, NCOLS, R, true><<<blocks, 256, sm, s>>>(static_cast<const uint8_t*>(w),
+                                                                            static_cast<const Q81Block*>(x), y, n_in, n_out);
+    else
+        native_mmvq_iacc_kernel<P, K, NCOLS, R><<<blocks, 256, 0, s>>>(static_cast<const uint8_t*>(w),
+                                                                      static_cast<const Q81Block*>(x), y, n_in, n_out);
+}
+template<template<int> class P, int K, int NCOLS>
+void iacc_launch_n(const void* w, const void* x, float* y, int n_in, int n_out, cudaStream_t s) {
+    switch (iacc_rows(n_out)) {
+        case 2: iacc_launch_r<P, K, NCOLS, 2>(w, x, y, n_in, n_out, s); break;
+        case 4: iacc_launch_r<P, K, NCOLS, 4>(w, x, y, n_in, n_out, s); break;
+        default: iacc_launch_r<P, K, NCOLS, 1>(w, x, y, n_in, n_out, s); break;
+    }
+}
+template<template<int> class P, int K>
+void iacc_launch_k(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+    switch (ncols) {
+        case 1: iacc_launch_n<P, K, 1>(w, x, y, n_in, n_out, s); break;
+        case 2: iacc_launch_n<P, K, 2>(w, x, y, n_in, n_out, s); break;
+        case 3: iacc_launch_n<P, K, 3>(w, x, y, n_in, n_out, s); break;
+        case 4: iacc_launch_n<P, K, 4>(w, x, y, n_in, n_out, s); break;
+        case 5: iacc_launch_n<P, K, 5>(w, x, y, n_in, n_out, s); break;
+        case 6: iacc_launch_n<P, K, 6>(w, x, y, n_in, n_out, s); break;
+        case 7: iacc_launch_n<P, K, 7>(w, x, y, n_in, n_out, s); break;
+        case 8: iacc_launch_n<P, K, 8>(w, x, y, n_in, n_out, s); break;
+        default: throw std::invalid_argument("native MMVQ (iacc) requires 1 <= ncols <= 8");
+    }
+}
+template<template<int> class P>
+void iacc_launch(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+    if (iacc_k(n_in / QK) == 4) iacc_launch_k<P, 4>(w, x, y, n_in, n_out, ncols, s);
+    else iacc_launch_k<P, 2>(w, x, y, n_in, n_out, ncols, s);
+}
+// true when the iacc layout took the call (its type is switched on)
+template<typename F>
+bool iacc_try(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+    const int m = iacc_mask();
+    if (m == 0 || ncols > 8) return false;   // its kernels take 1..8 columns; the wave kernel goes to 16 (VERIFY_MAX_T > 8)
+    // #5033's four-lane kernel (STRATA_MMVQ_Q6X4) takes Q6_K ahead of this layout
+    if constexpr (std::is_same_v<F, Q6KTraits>) { if (ncols <= wave_lds().q6_t) return false; }
+    if constexpr (std::is_same_v<F, Q6KTraits>) { if (m & 1) { iacc_launch<IaccQ6K>(w, x, y, n_in, n_out, ncols, s); return true; } }
+    if constexpr (std::is_same_v<F, Q4KTraits>) { if (m & 2) { iacc_launch<IaccQ4K>(w, x, y, n_in, n_out, ncols, s); return true; } }
+    if constexpr (std::is_same_v<F, Q5KTraits>) { if (m & 4) { iacc_launch<IaccQ5K>(w, x, y, n_in, n_out, ncols, s); return true; } }
+    return false;
+}
+
 template<typename F>
 void wave_launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     const auto s = static_cast<cudaStream_t>(stream);
+    if (g906_try<F>(weights, x_q8_1, y, n_in, n_out, ncols, s)) return;
+    if (iacc_try<F>(weights, x_q8_1, y, n_in, n_out, ncols, s)) return;
     switch (ncols) {
         case 1: wave_launch_n<F, 1>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 2: wave_launch_n<F, 2>(weights, x_q8_1, y, n_in, n_out, s); break;
