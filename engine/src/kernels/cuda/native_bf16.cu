@@ -621,7 +621,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         return true;
     }
 #endif
-#ifdef STRATA_Q4_OPT
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
     if (strata::core::q4_opt_enabled() && !rows && n_tok >= 2 && n_tok <= 8 && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && (ldx & 1) == 0 &&
         x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr && y_aux != nullptr &&
         (reinterpret_cast<uintptr_t>(x) & 7u) == 0 && mmvf_block_size(n_in) == 256) {

@@ -6367,7 +6367,7 @@ index 85e935c15..6b1fcb9d5 100644
                           const float* kcur, const float* vcur, int cur_stride, int n_tok,
                           const QsaShapes& s, void* stream) {
 diff --git a/engine/src/kernels/cuda/native_bf16.cu b/engine/src/kernels/cuda/native_bf16.cu
-index 469a454c6..8177f4f43 100644
+index 469a454c6..2f8bbc80f 100644
 --- a/engine/src/kernels/cuda/native_bf16.cu
 +++ b/engine/src/kernels/cuda/native_bf16.cu
 @@ -6,6 +6,9 @@
@@ -6449,14 +6449,16 @@ index 469a454c6..8177f4f43 100644
      else bf16_f32_mmvf_rows_kernel<B, 8, RPB><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
  }
  
-@@ -601,7 +621,6 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t*
+@@ -601,8 +621,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t*
          return true;
      }
  #endif
 -    static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
- #ifdef STRATA_Q4_OPT
+-#ifdef STRATA_Q4_OPT
++#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
      if (strata::core::q4_opt_enabled() && !rows && n_tok >= 2 && n_tok <= 8 && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && (ldx & 1) == 0 &&
          x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr && y_aux != nullptr &&
+         (reinterpret_cast<uintptr_t>(x) & 7u) == 0 && mmvf_block_size(n_in) == 256) {
 @@ -624,6 +643,14 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t*
          return true;
      }
@@ -7801,14 +7803,14 @@ index 543bafbba..5e9e62f7d 100644
  #else
  #define STRATA_ATTN_CHUNK_SEL(M, PRE) ((PRE) ? attn_chunk_kernel_pre75<M> : attn_chunk_kernel<M>)
 diff --git a/engine/src/kernels/cuda/qsa_prompt_attn.cu b/engine/src/kernels/cuda/qsa_prompt_attn.cu
-index ce15a903d..6eb644a55 100644
+index ce15a903d..e2a2f6137 100644
 --- a/engine/src/kernels/cuda/qsa_prompt_attn.cu
 +++ b/engine/src/kernels/cuda/qsa_prompt_attn.cu
 @@ -3391,6 +3391,9 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
  
  bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                             int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
-+#if defined(STRATA_HIP_GFX906) && !defined(STRATA_KV_FP8)
++#if defined(STRATA_HIP_GFX906)
 +    if (qsa_prompt_attn_gfx906_batch(q, pools, ids, steps, cap, s, attn, n_q, stream)) return true;
 +#endif
      if (n_q <= 0) return true;
@@ -7816,10 +7818,10 @@ index ce15a903d..6eb644a55 100644
      {   // sm_75 or newer: the MMA above compiles for both.  sm_80+ runs the cp.async kernel (launch_i8); Turing has
 diff --git a/engine/src/kernels/cuda/qsa_prompt_attn_gfx906.cu b/engine/src/kernels/cuda/qsa_prompt_attn_gfx906.cu
 new file mode 100644
-index 000000000..f6c1cb19b
+index 000000000..833af8ecf
 --- /dev/null
 +++ b/engine/src/kernels/cuda/qsa_prompt_attn_gfx906.cu
-@@ -0,0 +1,271 @@
+@@ -0,0 +1,275 @@
 +// src/kernels/cuda/qsa_prompt_attn_gfx906.cu - the prompt path's QSA attention for the gfx906 (wave64) build.
 +//
 +// Why this exists: `qsa_prompt_attn_batch` (qsa_prompt_attn.cu) is written around m16n8k16 MMAs and cp.async, neither of
@@ -7842,6 +7844,7 @@ index 000000000..f6c1cb19b
 +// switch: it is a bit-identical permutation of the tile (proved by bench/gfx906_qsa_query_swizzle_probe), and the
 +// kernel as a whole is already the opt-in.
 +#include "strata/kernels/qsa_prompt_attn.hpp"
++#include "strata/kernels/kv_fp8.hpp"
 +#include "strata/core/geometry.hpp"
 +#include "strata/kernels/kv_q8.hpp"
 +
@@ -7853,14 +7856,13 @@ index 000000000..f6c1cb19b
 +#include <cstdlib>
 +
 +namespace strata::kernels {
-+#if defined(STRATA_HIP_GFX906) && !defined(STRATA_KV_FP8)
++#if defined(STRATA_HIP_GFX906)
 +namespace {
 +
 +constexpr int HD = 256;           // head_dim
-+constexpr int G = 12;             // query heads per KV head (24 / 2)
-+static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
-+                  G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv,
-+              "qsa_prompt_attn_gfx906 is compiled for core/geometry.hpp");
++constexpr int G = strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv;
++static_assert(HD == strata::core::kCompiledGeometry.head_dim && (G == 12 || G == 8),
++              "qsa_prompt_attn_gfx906 supports head_dim=256 and G=12 (flash_next) or G=8 (q4_lite)");
 +constexpr int CHUNK = 64;         // selected cells per pass
 +constexpr int THREADS = 256;      // 8 warps: scores warp-per-cell, values thread-per-dimension
 +constexpr int WARPS = THREADS / 32;
@@ -8069,7 +8071,11 @@ index 000000000..f6c1cb19b
 +                                  const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q,
 +                                  void* stream) {
 +    if (!prompt_attn_enabled() || n_q <= 0 || cap <= 0) return false;
-+    if (s.n_head != 24 || s.n_head_kv != 2 || s.head_dim != HD || s.page_size <= 0) return false;
++#if defined(STRATA_KV_FP8)
++    if (kv_fp8_enabled()) return false;
++#endif
++    if (s.n_head != strata::core::kCompiledGeometry.n_head || s.n_head_kv != strata::core::kCompiledGeometry.n_head_kv ||
++        s.head_dim != HD || s.page_size <= 0) return false;
 +    const int mode = gfx906_prompt_attn_mode(pools);
 +    if (mode < 0) return false;
 +    const dim3 grid((unsigned) n_q, (unsigned) s.n_head_kv);
@@ -8988,6 +8994,18 @@ index 06d3cbde3..d1c954759 100644
      // HIP graphs cost more than they save on RDNA (R9700, Compact: 46 tok/s with, 68 without): off unless STRATA_Q4_GRAPH=1 (or STRATA_HALO_Q4=1 on Strix Halo, where one-stream graphs are on)
      if (const char* eg = std::getenv("STRATA_Q4_GRAPH")) I.graphs = eg[0] == '1';
      else I.graphs = I.halo != 0 && halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true);
+diff --git a/engine/src/q4lite/q4_mixer_sources.cmake b/engine/src/q4lite/q4_mixer_sources.cmake
+index bc8741843..903e7cd6a 100644
+--- a/engine/src/q4lite/q4_mixer_sources.cmake
++++ b/engine/src/q4lite/q4_mixer_sources.cmake
+@@ -4,6 +4,7 @@
+ set(_kc ${engine_root}/src/kernels/cuda)
+ set(Q4_MIXER_KERNELS
+   ${_kc}/qsa.cu ${_kc}/qsa_decode_attn.cu ${_kc}/qsa_prompt_attn.cu ${_kc}/qsa_select.cu ${_kc}/qsa_pattn.cu
++  ${_kc}/qsa.cu ${_kc}/qsa_decode_attn.cu ${_kc}/qsa_prompt_attn_gfx906.cu ${_kc}/qsa_select.cu ${_kc}/qsa_pattn.cu
+   ${_kc}/fused_gdn.cu ${_kc}/verify_kernels.cu ${_kc}/rope.cu ${_kc}/kv_q8.cu ${_kc}/kv_q4.cu ${_kc}/kv_stream.cu
+   ${_kc}/native_rope.cu ${_kc}/native_qsa.cu ${_kc}/native_qsa_indexer.cu ${_kc}/native_qsa_score.cu
+   ${engine_root}/src/prefill/gdn_chunk.cu
 diff --git a/engine/src/q4lite/q4_moe.cu b/engine/src/q4lite/q4_moe.cu
 index 4d3bbbbe5..0dea98967 100644
 --- a/engine/src/q4lite/q4_moe.cu
@@ -9116,6 +9134,128 @@ index 4d3bbbbe5..0dea98967 100644
          if (lane == 0) {
  #pragma unroll
              for (int r = 0; r < kGRB; ++r)
+diff --git a/terminal/tools/mtp_qwen4_rt.py b/terminal/tools/mtp_qwen4_rt.py
+index b6f4f39b4..e5601adcf 100644
+--- a/terminal/tools/mtp_qwen4_rt.py
++++ b/terminal/tools/mtp_qwen4_rt.py
+@@ -223,13 +223,19 @@ def main() -> int:
+     hc_pair("mlp_hyper_connection", "blk.40.hc_ffn_down_inject.weight", "blk.40.hc_ffn_up.weight",
+             "blk.40.hc_ffn_norm.weight")
+ 
++    def q8_dense_bytes(src: str) -> bytes:
++        t = T[src]
++        if int(t.tensor_type) == int(Q.Q8_0):
++            return raw_bytes(src)
++        return q8_0(mat(src))
++
+     # ---- attention projections (Q8_0 in, Q8_0 out) and their norms
+     for src, dst in (("blk.40.attn_q.weight", "self_attn.q_proj.weight"),
+                      ("blk.40.attn_k.weight", "self_attn.k_proj.weight"),
+                      ("blk.40.attn_v.weight", "self_attn.v_proj.weight"),
+                      ("blk.40.attn_output.weight", "self_attn.o_proj.weight")):
+         t = T[src]
+-        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
++        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), q8_dense_bytes(src))
+     for src, dst in (("blk.40.attn_q_norm.weight", "self_attn.q_norm.weight"),
+                      ("blk.40.attn_k_norm.weight", "self_attn.k_norm.weight")):
+         g = norm_values(src)
+@@ -239,9 +245,9 @@ def main() -> int:
+     for src, dst in (("blk.40.ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight"),
+                      ("blk.40.ffn_up_shexp.weight", "mlp.shared_expert.up_proj.weight")):
+         t = T[src]
+-        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
++        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), q8_dense_bytes(src))
+     t = T["blk.40.ffn_down_shexp.weight"]
+-    o.add("mlp.shared_expert.down_proj.weight", "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes("blk.40.ffn_down_shexp.weight"))
++    o.add("mlp.shared_expert.down_proj.weight", "q8_0", int(t.shape[1]), int(t.shape[0]), q8_dense_bytes("blk.40.ffn_down_shexp.weight"))
+     # the runtime reads both of these through bf16(): the router scores and the shared-expert gate are BF16
+     rg = mat("blk.40.ffn_gate_inp.weight")
+     o.add("mlp.gate.weight", "bf16", rg.shape[0], rg.shape[1], bf16(rg))
+@@ -253,7 +259,7 @@ def main() -> int:
+     if not a.strip_unused_embd:
+         for src in ("token_embd.weight", "output.weight"):
+             t = T[src]
+-            o.add(src, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
++            o.add(src, "q8_0", int(t.shape[1]), int(t.shape[0]), q8_dense_bytes(src))
+ 
+     dense_bytes = o.close()
+ 
+@@ -261,31 +267,31 @@ def main() -> int:
+         dv = build_draft_vocab(n_vocab, a.draft_vocab_k, a.vocab_freq)
+         (out / "draft_vocab.bin").write_bytes(dv.tobytes())
+ 
+-    # ---- routed experts: Q8_0 (pass-through) or Q4_0 / IQ4_NL requantized native [gate | up | down] blobs
++    # ---- routed experts: native pass-through (Q8_0, Q4_K, Q5_K, Q6_K, Q4_0, IQ4_NL) or Q8_0 -> Q4_0 / IQ4_NL requant
+     gt, ut, dt = T["blk.40.ffn_gate_exps.weight"], T["blk.40.ffn_up_exps.weight"], T["blk.40.ffn_down_exps.weight"]
+-    for t, name in ((gt, "gate"), (ut, "up"), (dt, "down")):
+-        if int(t.tensor_type) != int(Q.Q8_0):
+-            raise SystemExit(f"{name} experts are {t.tensor_type}, not Q8_0")
++    NATIVE_PASS = {
++        int(Q.Q4_0):   (32,  18,  "Q4_0"),
++        int(Q.Q8_0):   (32,  34,  "Q8_0"),
++        int(Q.Q4_K):   (256, 144, "Q4_K"),
++        int(Q.Q5_K):   (256, 176, "Q5_K"),
++        int(Q.Q6_K):   (256, 210, "Q6_K"),
++        int(Q.IQ4_NL): (32,  18,  "IQ4_NL"),
++    }
++    gt_t, ut_t, dt_t = int(gt.tensor_type), int(ut.tensor_type), int(dt.tensor_type)
++    if gt_t != ut_t or gt_t not in NATIVE_PASS or dt_t not in NATIVE_PASS:
++        raise SystemExit(f"unsupported blk.40 expert types: gate={gt_t} up={ut_t} down={dt_t}")
+     ne = int(gt.shape[2])
+     h, ff = int(gt.shape[0]), int(gt.shape[1])
+-    q8_gu_row = (h // 32) * 34
+-    q8_d_row = (ff // 32) * 34
+-    gbytes = np.ascontiguousarray(gt.data).reshape(ne, ff, q8_gu_row)
+-    ubytes = np.ascontiguousarray(ut.data).reshape(ne, ff, q8_gu_row)
+-    dbytes = np.ascontiguousarray(dt.data).reshape(ne, h, q8_d_row)
+-    if a.experts == "q8_0":
+-        exp_qtype = int(Q.Q8_0)
+-        exp_name = "Q8_0"
+-        gu_row, d_row = q8_gu_row, q8_d_row
+-        blob = 2 * ff * gu_row + h * d_row
+-        with open(out / "experts.bin", "wb") as f:
+-            for e in range(ne):
+-                f.write(gbytes[e].tobytes())
+-                f.write(ubytes[e].tobytes())
+-                f.write(dbytes[e].tobytes())
+-    else:
++    gu_blk, gu_b, gu_nm = NATIVE_PASS[gt_t]
++    dn_blk, dn_b, dn_nm = NATIVE_PASS[dt_t]
++    src_gu_row = (h // gu_blk) * gu_b
++    src_d_row = (ff // dn_blk) * dn_b
++    gbytes = np.ascontiguousarray(gt.data).view(np.uint8).reshape(ne, ff, src_gu_row)
++    ubytes = np.ascontiguousarray(ut.data).view(np.uint8).reshape(ne, ff, src_gu_row)
++    dbytes = np.ascontiguousarray(dt.data).view(np.uint8).reshape(ne, h, src_d_row)
++    if gt_t == int(Q.Q8_0) and dt_t == int(Q.Q8_0) and a.experts != "q8_0":
+         qfn = iq4_nl if a.experts == "iq4_nl" else q4_0
+-        exp_qtype = int(Q.IQ4_NL) if a.experts == "iq4_nl" else int(Q.Q4_0)
++        gu_qtype = d_qtype = int(Q.IQ4_NL) if a.experts == "iq4_nl" else int(Q.Q4_0)
+         exp_name = "IQ4_NL" if a.experts == "iq4_nl" else "Q4_0"
+         gu_row = (h // 32) * 18
+         d_row = (ff // 32) * 18
+@@ -298,10 +304,20 @@ def main() -> int:
+                 f.write(qfn(gf))
+                 f.write(qfn(uf))
+                 f.write(qfn(df))
++    else:
++        gu_qtype, d_qtype = gt_t, dt_t
++        exp_name = gu_nm if gu_nm == dn_nm else f"{gu_nm}/{dn_nm}"
++        gu_row, d_row = src_gu_row, src_d_row
++        blob = 2 * ff * gu_row + h * d_row
++        with open(out / "experts.bin", "wb") as f:
++            for e in range(ne):
++                f.write(gbytes[e].tobytes())
++                f.write(ubytes[e].tobytes())
++                f.write(dbytes[e].tobytes())
+     (out / "experts.txt").write_text(
+         "format native\n"
+-        f"gu_type {exp_qtype}\n"
+-        f"d_type {exp_qtype}\n"
++        f"gu_type {gu_qtype}\n"
++        f"d_type {d_qtype}\n"
+         f"n_expert {ne}\n"
+         f"n_embd {h}\n"
+         f"n_ff {ff}\n"
 diff --git a/terminal/tools/vision/own/cpu_caps.h b/terminal/tools/vision/own/cpu_caps.h
 index 839c0143a..10902b588 100644
 --- a/terminal/tools/vision/own/cpu_caps.h

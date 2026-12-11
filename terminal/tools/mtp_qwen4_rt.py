@@ -223,13 +223,19 @@ def main() -> int:
     hc_pair("mlp_hyper_connection", "blk.40.hc_ffn_down_inject.weight", "blk.40.hc_ffn_up.weight",
             "blk.40.hc_ffn_norm.weight")
 
+    def q8_dense_bytes(src: str) -> bytes:
+        t = T[src]
+        if int(t.tensor_type) == int(Q.Q8_0):
+            return raw_bytes(src)
+        return q8_0(mat(src))
+
     # ---- attention projections (Q8_0 in, Q8_0 out) and their norms
     for src, dst in (("blk.40.attn_q.weight", "self_attn.q_proj.weight"),
                      ("blk.40.attn_k.weight", "self_attn.k_proj.weight"),
                      ("blk.40.attn_v.weight", "self_attn.v_proj.weight"),
                      ("blk.40.attn_output.weight", "self_attn.o_proj.weight")):
         t = T[src]
-        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
+        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), q8_dense_bytes(src))
     for src, dst in (("blk.40.attn_q_norm.weight", "self_attn.q_norm.weight"),
                      ("blk.40.attn_k_norm.weight", "self_attn.k_norm.weight")):
         g = norm_values(src)
@@ -239,9 +245,9 @@ def main() -> int:
     for src, dst in (("blk.40.ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight"),
                      ("blk.40.ffn_up_shexp.weight", "mlp.shared_expert.up_proj.weight")):
         t = T[src]
-        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
+        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), q8_dense_bytes(src))
     t = T["blk.40.ffn_down_shexp.weight"]
-    o.add("mlp.shared_expert.down_proj.weight", "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes("blk.40.ffn_down_shexp.weight"))
+    o.add("mlp.shared_expert.down_proj.weight", "q8_0", int(t.shape[1]), int(t.shape[0]), q8_dense_bytes("blk.40.ffn_down_shexp.weight"))
     # the runtime reads both of these through bf16(): the router scores and the shared-expert gate are BF16
     rg = mat("blk.40.ffn_gate_inp.weight")
     o.add("mlp.gate.weight", "bf16", rg.shape[0], rg.shape[1], bf16(rg))
@@ -253,7 +259,7 @@ def main() -> int:
     if not a.strip_unused_embd:
         for src in ("token_embd.weight", "output.weight"):
             t = T[src]
-            o.add(src, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
+            o.add(src, "q8_0", int(t.shape[1]), int(t.shape[0]), q8_dense_bytes(src))
 
     dense_bytes = o.close()
 
@@ -261,31 +267,31 @@ def main() -> int:
         dv = build_draft_vocab(n_vocab, a.draft_vocab_k, a.vocab_freq)
         (out / "draft_vocab.bin").write_bytes(dv.tobytes())
 
-    # ---- routed experts: Q8_0 (pass-through) or Q4_0 / IQ4_NL requantized native [gate | up | down] blobs
+    # ---- routed experts: native pass-through (Q8_0, Q4_K, Q5_K, Q6_K, Q4_0, IQ4_NL) or Q8_0 -> Q4_0 / IQ4_NL requant
     gt, ut, dt = T["blk.40.ffn_gate_exps.weight"], T["blk.40.ffn_up_exps.weight"], T["blk.40.ffn_down_exps.weight"]
-    for t, name in ((gt, "gate"), (ut, "up"), (dt, "down")):
-        if int(t.tensor_type) != int(Q.Q8_0):
-            raise SystemExit(f"{name} experts are {t.tensor_type}, not Q8_0")
+    NATIVE_PASS = {
+        int(Q.Q4_0):   (32,  18,  "Q4_0"),
+        int(Q.Q8_0):   (32,  34,  "Q8_0"),
+        int(Q.Q4_K):   (256, 144, "Q4_K"),
+        int(Q.Q5_K):   (256, 176, "Q5_K"),
+        int(Q.Q6_K):   (256, 210, "Q6_K"),
+        int(Q.IQ4_NL): (32,  18,  "IQ4_NL"),
+    }
+    gt_t, ut_t, dt_t = int(gt.tensor_type), int(ut.tensor_type), int(dt.tensor_type)
+    if gt_t != ut_t or gt_t not in NATIVE_PASS or dt_t not in NATIVE_PASS:
+        raise SystemExit(f"unsupported blk.40 expert types: gate={gt_t} up={ut_t} down={dt_t}")
     ne = int(gt.shape[2])
     h, ff = int(gt.shape[0]), int(gt.shape[1])
-    q8_gu_row = (h // 32) * 34
-    q8_d_row = (ff // 32) * 34
-    gbytes = np.ascontiguousarray(gt.data).reshape(ne, ff, q8_gu_row)
-    ubytes = np.ascontiguousarray(ut.data).reshape(ne, ff, q8_gu_row)
-    dbytes = np.ascontiguousarray(dt.data).reshape(ne, h, q8_d_row)
-    if a.experts == "q8_0":
-        exp_qtype = int(Q.Q8_0)
-        exp_name = "Q8_0"
-        gu_row, d_row = q8_gu_row, q8_d_row
-        blob = 2 * ff * gu_row + h * d_row
-        with open(out / "experts.bin", "wb") as f:
-            for e in range(ne):
-                f.write(gbytes[e].tobytes())
-                f.write(ubytes[e].tobytes())
-                f.write(dbytes[e].tobytes())
-    else:
+    gu_blk, gu_b, gu_nm = NATIVE_PASS[gt_t]
+    dn_blk, dn_b, dn_nm = NATIVE_PASS[dt_t]
+    src_gu_row = (h // gu_blk) * gu_b
+    src_d_row = (ff // dn_blk) * dn_b
+    gbytes = np.ascontiguousarray(gt.data).view(np.uint8).reshape(ne, ff, src_gu_row)
+    ubytes = np.ascontiguousarray(ut.data).view(np.uint8).reshape(ne, ff, src_gu_row)
+    dbytes = np.ascontiguousarray(dt.data).view(np.uint8).reshape(ne, h, src_d_row)
+    if gt_t == int(Q.Q8_0) and dt_t == int(Q.Q8_0) and a.experts != "q8_0":
         qfn = iq4_nl if a.experts == "iq4_nl" else q4_0
-        exp_qtype = int(Q.IQ4_NL) if a.experts == "iq4_nl" else int(Q.Q4_0)
+        gu_qtype = d_qtype = int(Q.IQ4_NL) if a.experts == "iq4_nl" else int(Q.Q4_0)
         exp_name = "IQ4_NL" if a.experts == "iq4_nl" else "Q4_0"
         gu_row = (h // 32) * 18
         d_row = (ff // 32) * 18
@@ -298,10 +304,20 @@ def main() -> int:
                 f.write(qfn(gf))
                 f.write(qfn(uf))
                 f.write(qfn(df))
+    else:
+        gu_qtype, d_qtype = gt_t, dt_t
+        exp_name = gu_nm if gu_nm == dn_nm else f"{gu_nm}/{dn_nm}"
+        gu_row, d_row = src_gu_row, src_d_row
+        blob = 2 * ff * gu_row + h * d_row
+        with open(out / "experts.bin", "wb") as f:
+            for e in range(ne):
+                f.write(gbytes[e].tobytes())
+                f.write(ubytes[e].tobytes())
+                f.write(dbytes[e].tobytes())
     (out / "experts.txt").write_text(
         "format native\n"
-        f"gu_type {exp_qtype}\n"
-        f"d_type {exp_qtype}\n"
+        f"gu_type {gu_qtype}\n"
+        f"d_type {d_qtype}\n"
         f"n_expert {ne}\n"
         f"n_embd {h}\n"
         f"n_ff {ff}\n"

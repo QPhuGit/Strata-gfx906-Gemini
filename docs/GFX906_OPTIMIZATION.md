@@ -1,6 +1,6 @@
 # Strata-gfx906-Gemini: General AMD HIP & Vega 20 (`gfx906`) + AVX2 Optimization Guide
 
-> - **Upstream Base:** Strata `v0.2.29` / Release `v2.3.0` (`strata 0.1.77` + `strata-inkling 0.1.77` + `strata-q4-lite 0.1.77` + `strata-q4-gguf` + `strata-topo`, Bare-Metal & Docker ROCm 7.14 + Ubuntu 24.04)
+> - **Upstream Base:** Strata `v0.2.29` / Release `v2.3.1` (`strata 0.1.77` + `strata-inkling 0.1.77` + `strata-q4-lite 0.1.77` + `strata-q4-gguf` + `strata-topo`, Bare-Metal & Docker ROCm 7.14 + Ubuntu 24.04)
 > - **Optimization Authors:** Gemini Argon and Neon
 > - **Target Hardware:** General AMD HIP GPUs with dedicated Vega 20 (`gfx906`: Radeon Pro VII / Radeon VII / Instinct MI50 16 GB & 32 GB / MI60) Wave64 DLOPS + x86_64 AVX2-only CPUs (e.g., Dual Intel Xeon E5-2673 v4 Broadwell-EP)
 > - **Quality Guarantee:** **Zero Quality Degradation / 100% Bitwise Parity** — verified with `22/22` CTest parity suites (`0 failures`), `ink_hip_test`, `--selfcheck --verify-hash`, and `DFlash 2` `--spec-check` (`RESULT: identical`, `max|dlogit| = 0`).
@@ -224,12 +224,19 @@ With `strata::core::ink_auto_chunk` (automatic `chunk=2048`, `SWA KV ring=3072` 
   - **`Gemini_Golden_F16` (`F16=1, HC_MIX_H16=1, rocBLAS 5.5, FAST_RO=0`):** **`12/12` Bitwise decode** (`56.2 s`, `+30%` faster than `hboyd_C` `73.2 s`); on batched long-context prefill (`2,652 -> 37,886` tokens): **`KL = 2.82e-04 -> 4.65e-04`**, **`4/4` Top-1**, **`20/20` Top-5**, **`0/4` SureFlip**, **`3/3` Needle 32K FOUND** (`34.0 s` @ `22.8K` vs `48.1 s` for `hboyd_D`).
   - **`Gemini_FastRO` (`STRATA_G906_FAST_RO=1`):** On 12 real prompts: `Med KL = 1.66e-03`, **`98.3%` Top-5** (vs `95.0%` `hboyd_D`), **`0/12` SureFlip** (`51.2 s`); on batched prefill (`2.6K -> 37.9K`): **`KL = 1.43e-04 -> 5.71e-04`** (1.13x–1.98x closer to Stock than `hboyd_D` at every depth!), **`4/4` Top-1**, **`20/20` Top-5**, **`0/4` SureFlip**, **`3/3` Needle 32K FOUND** (`32.4 s` @ `22.8K`, **`+48%` faster** than `hboyd_D`).
 
-#### Release `v2.3.0` Verified on MI50 32 GB (Rebased onto Upstream Strata `v0.2.29` / `0.1.77` + Full MI50 ISA Audit)
+#### Release `v2.3.1` Verified on MI50 32 GB (Rebased onto Upstream Strata `v0.2.29` / `0.1.77` + Full MI50 ISA Audit)
 - **Upstream `v0.2.29` (`0.1.77`) + `gfx906` HIP Fixes:** Rebased cleanly onto `Niko1221/Strata v0.2.29` (Control `0.1.77`, Qwen4 `0.1.77`, `tree_verify_kernels.cu`, `empty0229-fix`), added `cudaMemset2DAsync`/`cudaMemcpy2DAsync` HIP aliases, and enabled `STRATA_HIP_GFX906` guards on `gdn_deferred_*`, `kv_append_q8_groups`, and `native_qsa_indexer_append_groups`.
 - **MI50 (`gfx906`) ISA Audit Wins (100% Bitwise-Exact):**
   - **`strata-q4-lite 0.1.77` (`Qwen4-35B-A3B-Balanced.strata`):** Ported GFX9 DPP + `ds_swizzle_b32` into `hip_compat/intrinsics.hpp` (eliminated `~6,784` `ds_bpermute_b32`), switched `q4_moe.cu` + `ling32_dev.cuh::load_w8` to `address_space(1)` `global_load`, enabled default HIP Graph on `gfx906`, and leveraged **`9,596 × v_dot4_i32_i8`** (`6,192` in `q4_moe`, `2,320` in `q4_hc`, `1,080` in `q4_mtp`): **`60.49 tok/s`** plain (`+11.0%`), **`68.09 tok/s`** MTP `--spec 1` (`1/1 IDENTICAL`, `+10.8%`), **`63.09 tok/s`** MTP `--spec 2` (`1/1 IDENTICAL`), **`36.21 tok/s`** Loop adapter (`+3.8%`).
   - **`strata 0.1.77` & `strata-q4-gguf`:** Fixed Wave64 `__launch_bounds__` in `native_mmvq_multi_kernel` (`20 -> 0` spills across all `1,528` kernels) and `expdec_gu_kernel`/`expdec_down_kernel` (`16 -> 0` active spills); verified `5/5` CTest Bitwise Parity PASS and `STRATA_HC_MIX_H16` **`17/17` WinHash / `0.00e+00`** bitwise parity on `v0.2.29`'s `mixed_out` path.
   - **`strata-inkling 0.1.77`:** Eliminated `24` Clang-23 VGPR spills in `k_moe_grouped_w2` (`[selfcheck] PASS`, **`497.4 ppts` / `46.3 tps`** on `SQ-20.strata`).
+
+#### Release `v2.3.1` Qwen4 GSQ-RCO Max Prefill (`1,265.7 tok/s`), `111.7 tok/s` Exact MTP & Unified Tuning (`Strata v0.2.29` / `0.1.77`)
+- **Unified `Qwen3.8 + Qwen4` `rocBLAS 5.5` Tensile Table (`gfx906-rocblas-5.5.0.cd957402309.txt`):** Merged 90 verified `Qwen4` (`q4_lite`) Dense + small-MoE (`T=32..256`, `1.16x–3.46x` gain; non-Tensile `solution=-9` excluded) rows with `Qwen3.8` so one bundled file accelerates both engines automatically.
+- **`qsa_prompt_attn_gfx906.cu` Generalized to `G=8` (`Qwen4`):** Unlocked online-softmax FlashAttention for `q4_lite` (`16/2` heads, `--kv int8/fp16`, runtime guarded against `kv_fp8_enabled()`): cut `qsa attn` by `-19.2%` at 4K (`501 -> 405 ms`) and `-267 ms` at 16K (`Top1=OK`, `SureFlip=False`).
+- **Native `Q4_K` + Mixed-Dense `mtp_qwen4_rt.py`:** Added native `Q4_K`/`Q5_K`/`Q6_K` pass-through and non-`Q8_0` dense conversion (`q8_0(mat(src))`) to `terminal/tools/mtp_qwen4_rt.py`, enabling direct extraction of `ISTA-DASLab` Shard 1 Dec-7 `blk.40` MTP (`510 MiB` VRAM with `--strip-unused-embd`).
+- **Measured `Qwen4-35B-A3B-GSQ-RCO-IQ3_S` on MI50 32 GB (150 W, `100% VRAM`):** **`111.69 tok/s`** Exact MTP `--spec 3` (`100% IDENTICAL`, `67.6%` accept), **`942.4 / 963.9 tok/s`** 4K prefill (`chunk=4096`), **`1,167.8 tok/s`** 16K (`chunk=8192`), **`1,246.2 / 1,265.7 tok/s`** 16K (`chunk=16384`); `STRATA_HC_MIX_H16` verified `14/14 WinHash, 0.00e+00` bitwise on `q4_lite`.
+- **New User Guide:** Added [`docs/USER_GUIDE_GFX906.md`](USER_GUIDE_GFX906.md) with step-by-step setup and ready-to-use `active.json` configs for all 4 engines.
 
 ## Environment Variables Reference (`STRATA_*` on AMD `gfx906`)
 

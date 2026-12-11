@@ -20,6 +20,7 @@
 // switch: it is a bit-identical permutation of the tile (proved by bench/gfx906_qsa_query_swizzle_probe), and the
 // kernel as a whole is already the opt-in.
 #include "strata/kernels/qsa_prompt_attn.hpp"
+#include "strata/kernels/kv_fp8.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/kv_q8.hpp"
 
@@ -31,14 +32,13 @@
 #include <cstdlib>
 
 namespace strata::kernels {
-#if defined(STRATA_HIP_GFX906) && !defined(STRATA_KV_FP8)
+#if defined(STRATA_HIP_GFX906)
 namespace {
 
 constexpr int HD = 256;           // head_dim
-constexpr int G = 12;             // query heads per KV head (24 / 2)
-static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
-                  G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv,
-              "qsa_prompt_attn_gfx906 is compiled for core/geometry.hpp");
+constexpr int G = strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv;
+static_assert(HD == strata::core::kCompiledGeometry.head_dim && (G == 12 || G == 8),
+              "qsa_prompt_attn_gfx906 supports head_dim=256 and G=12 (flash_next) or G=8 (q4_lite)");
 constexpr int CHUNK = 64;         // selected cells per pass
 constexpr int THREADS = 256;      // 8 warps: scores warp-per-cell, values thread-per-dimension
 constexpr int WARPS = THREADS / 32;
@@ -247,7 +247,11 @@ bool qsa_prompt_attn_gfx906_batch(const float* q, const QsaAttnPools& pools, con
                                   const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q,
                                   void* stream) {
     if (!prompt_attn_enabled() || n_q <= 0 || cap <= 0) return false;
-    if (s.n_head != 24 || s.n_head_kv != 2 || s.head_dim != HD || s.page_size <= 0) return false;
+#if defined(STRATA_KV_FP8)
+    if (kv_fp8_enabled()) return false;
+#endif
+    if (s.n_head != strata::core::kCompiledGeometry.n_head || s.n_head_kv != strata::core::kCompiledGeometry.n_head_kv ||
+        s.head_dim != HD || s.page_size <= 0) return false;
     const int mode = gfx906_prompt_attn_mode(pools);
     if (mode < 0) return false;
     const dim3 grid((unsigned) n_q, (unsigned) s.n_head_kv);
