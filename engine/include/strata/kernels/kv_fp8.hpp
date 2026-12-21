@@ -12,6 +12,10 @@
 // text they were: the macros below are empty / false there.  The format is a process-wide switch (the engine runs one KV
 // format): kv_fp8_enabled() is what `QsaAttnPools::fp8` takes at construction and what the INT8 append / gather launchers read.
 #pragma once
+#include <cstdint>
+#if defined(__HIPCC__) && !defined(__forceinline__)
+#define __forceinline__ inline __attribute__((always_inline))
+#endif
 
 #include <cstdint>
 #include <cstring>
