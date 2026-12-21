@@ -581,7 +581,7 @@ struct Engine {
     bool pp_cls_ok(const char* env) const {
         if (std::getenv(env)) return true;
         return arch.cls == ncx::ArchClass::AMPERE || arch.cls == ncx::ArchClass::ADA || arch.cls == ncx::ArchClass::BW_SMALL || arch.cls == ncx::ArchClass::BW_BIG
-               || arch.cls == ncx::ArchClass::VOLTA || arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA3 || arch.cls == ncx::ArchClass::RDNA2;
+               || arch.cls == ncx::ArchClass::VOLTA || arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA3 || arch.cls == ncx::ArchClass::RDNA2 || arch.cls == ncx::ArchClass::GFX906;
     }
     int idx_tile() const {
         if (max_ctx >= 524288) return 8;
@@ -1498,7 +1498,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
 #if defined(STRATA_USE_HIP)
             ncx::set_gemm_wmma(acfg.wmma_gemm);
             ncx::set_hip_lds_tb(acfg.hip_lds_tb ? 1 : 0);
-            const bool hip_pp_ok = (arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA3 || arch.cls == ncx::ArchClass::RDNA2)
+            const bool hip_pp_ok = (arch.cls == ncx::ArchClass::RDNA4 || arch.cls == ncx::ArchClass::RDNA3 || arch.cls == ncx::ArchClass::RDNA2 || arch.cls == ncx::ArchClass::GFX906)
                                    && (double)arch.vram_bytes >= 7.5 * 1073741824.0;
             if (!std::getenv("NCX_PP_CHUNK") && hip_pp_ok) pp_max = 4096;
             if (!std::getenv("NCX_PP_DEFER") && hip_pp_ok) pp_defer = true;
@@ -1506,7 +1506,13 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             ncx::set_grouped_dp4a(arch.sm >= 61 ? acfg.grouped_dp4a : 0);
             ncx::set_grouped_prefill(acfg.grouped_prefill); ncx::set_bw_experts(acfg.bw_experts); ncx::set_grouped_f16(acfg.grouped_f16); ncx::set_grouped_i8(acfg.grouped_i8); ncx::arch_print(arch, acfg); arch_ready = true;
             overlap_in_graphs = std::getenv("NCX_OVERLAP_GRAPH") ? std::atoi(std::getenv("NCX_OVERLAP_GRAPH")) != 0 : acfg.shortcut_overlap;
-            ncpdl::g_on = (arch.sm >= 90 && !(std::getenv("NCX_PDL") && std::atoi(std::getenv("NCX_PDL")) == 0)) ? 1 : 0; }
+            ncpdl::g_on =
+#if defined(STRATA_USE_HIP)
+                0;
+#else
+                (arch.sm >= 90 && !(std::getenv("NCX_PDL") && std::atoi(std::getenv("NCX_PDL")) == 0)) ? 1 : 0;
+#endif
+        }
 #if defined(STRATA_USE_HIP)
         {
             const char* ek = std::getenv("NCX_ELASTIC_KV");
@@ -4557,7 +4563,15 @@ static int ncx_vmmtest() {
 
 #include "ncx_pptest.inc"
 
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+#include "strata/platform/numa_balancing.hpp"
+#endif
 int main(int argc, char** argv) {
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+    // #4866 / #4867: giữ bộ quét NUMA kernel khỏi vùng hipHostRegister (chống KFD queue eviction trên máy 2 socket)
+    if (const std::string numa = strata::platform::numa_balancing::keep_scanner_off(); !numa.empty())
+        std::fprintf(stderr, "%s\n", numa.c_str());
+#endif
     if (argc < 2) { std::fprintf(stderr, "usage: ncx s5check|run|golden|dumptaps --model PACK ...\n"); return 1; }
     {   // host wake-up policy of the per-layer router sync (NCX_SCHED=auto|spin|yield|block; spin measured no faster on the 3090 box)
         const char* sv = std::getenv("NCX_SCHED");

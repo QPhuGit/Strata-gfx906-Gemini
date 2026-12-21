@@ -1100,7 +1100,13 @@ __device__ __forceinline__ float fm_softplus(float x) { return (x <= 20.0f) ? lo
 
 // ---- Milestone 4: Zero-history speculative verify (read-only) + single-launch multi-layer commit ----
 // Saves ~208 MiB VRAM by eliminating ssm_hist and q/k/v_hist snapshots; bit-identical to sequential T=1 decode.
-__global__ void __launch_bounds__(128, 4) k_gdp_verify_ro(
+__global__ void
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+__launch_bounds__(128, 2)
+#else
+__launch_bounds__(128, 4)
+#endif
+k_gdp_verify_ro(
     ncx::GdpCommitDesc desc, __nv_bfloat16* __restrict__ out,
     int T, int H, float decay_lower_bound) {
     const int h = blockIdx.x;
@@ -1216,7 +1222,13 @@ __global__ void __launch_bounds__(128, 4) k_gdp_verify_ro(
 
 // Single-launch race-free multi-layer commit: 1 CTA (256 threads = 8 warps) owns 1 entire (layer, head).
 // Each warp owns 8 dv rows (64 rows total), and the same CTA updates q/k/v_conv in-place with zero cross-CTA races.
-__global__ void __launch_bounds__(256, 2) k_gdp_commit(
+__global__ void
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+__launch_bounds__(256, 1)
+#else
+__launch_bounds__(256, 2)
+#endif
+k_gdp_commit(
     const ncx::GdpCommitDesc* __restrict__ descs, int n_commit, int H, float decay_lower_bound) {
     const int li = blockIdx.x / H;
     const int h = blockIdx.x - li * H;

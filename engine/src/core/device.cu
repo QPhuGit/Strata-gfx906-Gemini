@@ -70,6 +70,8 @@ std::string arch_problem(const cudaDeviceProp& p, int ordinal) {
 const char* compiled_gpu_archs() {
 #if defined(STRATA_USE_HIP)
     return STRATA_HIP_ARCHS;
+#elif defined(STRATA_HIP_GFX906)
+    return "gfx906";
 #else
     return "";
 #endif
@@ -101,6 +103,14 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
 #if defined(STRATA_USE_HIP)
     std::snprintf(buf, sizeof(buf), "arch %s, %.1f GiB, wave%d", base_arch(p.gcnArchName).c_str(),
                   (double) p.totalGlobalMem / (1024.0 * 1024 * 1024), p.warpSize);
+#elif defined(STRATA_HIP_GFX906)
+    {
+        std::string ga(p.gcnArchName);
+        const std::size_t col = ga.find(':');
+        if (col != std::string::npos) ga.resize(col);
+        std::snprintf(buf, sizeof(buf), "arch %s, %.1f GiB, wave%d", ga.c_str(),
+                      (double) p.totalGlobalMem / (1024.0 * 1024 * 1024), p.warpSize);
+    }
 #else
     std::snprintf(buf, sizeof(buf), "compute capability %d.%d, %.1f GiB", p.major, p.minor,
                   (double) p.totalGlobalMem / (1024.0 * 1024 * 1024));
@@ -234,6 +244,25 @@ std::string gpu_arch_problem(int ordinal) {
         return "";
     }
     return arch_problem(p, ordinal);
+#elif defined(STRATA_HIP_GFX906)
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess || ordinal < 0 || ordinal >= count) {
+        cudaGetLastError();
+        return "";
+    }
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, ordinal) != cudaSuccess) {
+        cudaGetLastError();
+        return "";
+    }
+    std::string ga(p.gcnArchName);
+    const std::size_t col = ga.find(':');
+    if (col != std::string::npos) ga.resize(col);
+    if (p.warpSize != 64 || (!ga.empty() && ga != "gfx906")) {
+        return std::string("not gfx906 wave64 (") + (ga.empty() ? "unknown" : ga) + ", wave" +
+               std::to_string(p.warpSize) + ")";
+    }
+    return "";
 #else
     (void) ordinal;
     return "";
@@ -259,6 +288,8 @@ DeviceInfo device_info(int ordinal) {
     if (count == 0) {
 #if defined(STRATA_USE_HIP)
         throw CudaError(std::string("no HIP device is present; this engine was compiled for ") + STRATA_HIP_ARCHS, -1);
+#elif defined(STRATA_HIP_GFX906)
+        throw CudaError("no HIP device is present; this engine was compiled for gfx906", -1);
 #else
         throw CudaError("no CUDA device is present; Strata needs an NVIDIA GPU (RTX 20 series or newer)", -1);
 #endif

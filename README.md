@@ -1,3 +1,16 @@
+<!-- STRATA-GFX906-GEMINI-BANNER -->
+> This fork extends upstream **Strata v0.2.36.1** (`strata 0.1.88`, `strata-nemochonk 0.1.88`, `strata-inkling 0.1.83`) with general AMD HIP & `gfx906` (Radeon Pro VII / Radeon VII / Instinct MI50 16 GB & 32 GB / MI60) Wave64 DLOPS (`v_dot4_i32_i8`, `v_dot2_f32_f16`, `v_fma_mix_f32`, `v_perm_b32`, GFX9 DPP + `ds_swizzle_b32`), unified `librocblas` Tensile FP16 prefill (`Qwen3.8` & `Qwen4`), `qsa_prompt_attn_gfx906`, `DFlash 2` / `DMTP-5` Wave64 speculative decoding, and NUMA-aware AVX2 host optimizations — **with zero 16 GB / MI50 hardcoding, automatic GPU/ISA rollback, 100% Bitwise-Exact defaults where applicable, and opt-in `STRATA_G906_FAST_RO=1`**.
+>
+> - **NEW — `NemoChonk-Nano-95B-A7B Ultra` (`strata-nemochonk 0.1.88`, `47.22 GiB`, MI50 32 GB + AVX2 RAM):** First Wave64 `gfx906` port (`ArchClass::GFX906`, `0` active VGPR spills across `ncx_kernels.cu`, `v_perm_b32` `MX4`/`S3_K` `0`-LDS unpack, `global_load`, `hip q8h x8` trunk at **`763 GB/s`** LM head, `MX/MX` **`381 GB/s`** vs `116 GB/s` float, `MPOL_LOCAL` `#4867`, `0.1.88` `[pp-pool]` hotfix): **`53.9 tok/s`** plain, **`77.4 tok/s`** **`DMTP-5`** (`×1.44`, peak **`84.4 tok/s`**, `3/3` `100%` identical), **`374.6 tok/s`** 4K prefill (`sdot4` grouped), **`golden` 2,126 positions `99.67%` Top-1 / `KL 0.000417`** (`100%` bitwise repeatable, `0` bit flips), and **`Vision.strata` GPU PASS** (`1.34 s` @ `224×224`). *(Further NemoChonk prefill optimization planned for `v2.5.1`.)*
+> - **`Qwen4-35B-A3B` Unified One-Engine (`strata-q4` / `strata-q4-gguf 0.1.88`, MI50 32 GB, `100% VRAM`):** One `q4_lite`-geometry `strata` binary runs **`.strata`** (`Compact` / `Balanced` / `Ultra`, `Loop` 2-step, `MTP.strata`), **`GSQ-RCO`**, and **`UD`** — `0`-spill `q4s_expert.cu` (`0 ULP` `q4s_parity`), `4995/4995` Decode 100% exact (`KL = 0.000000`), and `252/252` verified `rocBLAS 5.5` tuning (`+53–65%` prefill).
+> - **`Qwen3.8-Flash-Next` (`strata 0.1.88`) & `Inkling-2-Mini v2` (`strata-inkling 0.1.83`):** `5/5` core parity PASS on Flash-Next; `24/24` `ink_*_test` + `ink_hip_test` (`OVERALL: PASS`) + `--selfcheck PASS` on `Inkling-2-Mini-SQ-20.strata` + `DFlash 2`.
+> - **Docker Hub (`qphu/strata-gfx906-gemini`) & Guides:** Ultra-slim Ubuntu 24.04 + ROCm 7.14 image shipping `strata-nemochonk`, `strata-q4` (`strata-q4-gguf`), `strata`, `strata-inkling`, `strata-vision`, `strata-vision-hip`, `strata-topo`, `tune_rocblas` & fixed `mtp_qwen4_rt.py` under clean SemVer tags (`2.5.0`, `2.5`, `2`, `latest`) — see [**`docs/USER_GUIDE_GFX906.md`**](docs/USER_GUIDE_GFX906.md), [**`docs/GFX906_OPTIMIZATION.md`**](docs/GFX906_OPTIMIZATION.md) & [**`docs/DOCKER_GFX906.md`**](docs/DOCKER_GFX906.md).
+>
+> **General AMD HIP & Vega 20 (`gfx906`) Unified Build — Release `v2.5.0` / Strata `v0.2.36.1` (`0.1.88`)**
+> - *Optimization engineering & ISA analysis developed with **Gemini Argon and Neon**.*
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">

@@ -310,10 +310,13 @@ __device__ __forceinline__ float hd_ue4m3(uint8_t c) {
 __global__ void __launch_bounds__(256) k_hdf2_gemv_sf4(const uint8_t* __restrict__ Wp, const uint8_t* __restrict__ Ws, float w_outer, const int8_t* __restrict__ xq,
                                                        const float* __restrict__ xs, float* __restrict__ Y, int M, int N, int K, int n_chunks) {
     extern __shared__ __align__(16) uint8_t g_smem[];
+#if !defined(__gfx906__)
     __shared__ uint16_t lut[256];
+#endif
     const int nb = K >> 5;
     int8_t* sq = reinterpret_cast<int8_t*>(g_smem);
     float* ss = reinterpret_cast<float*>(g_smem + (size_t)kGemvMR * K);
+#if !defined(__gfx906__)
     {
         const int mag[8] = {0, 1, 2, 3, 4, 6, 8, 12};
         const int lo = threadIdx.x & 15, hi = threadIdx.x >> 4;
@@ -321,6 +324,7 @@ __global__ void __launch_bounds__(256) k_hdf2_gemv_sf4(const uint8_t* __restrict
         const int vhi = (hi & 8) ? -mag[hi & 7] : mag[hi & 7];
         lut[threadIdx.x] = (uint16_t)(((uint32_t)(vlo & 0xFF)) | ((uint32_t)(vhi & 0xFF) << 8));
     }
+#endif
     const int mc = blockIdx.x % n_chunks;
     const int rb = blockIdx.x / n_chunks;
     const int m0 = mc * kGemvMR;
@@ -347,11 +351,27 @@ __global__ void __launch_bounds__(256) k_hdf2_gemv_sf4(const uint8_t* __restrict
         const float s0 = hd_ue4m3(wsr[2 * b]), s1 = hd_ue4m3(wsr[2 * b + 1]);
         const uint32_t wv[4] = {w.x, w.y, w.z, w.w};
         uint32_t d[8];
+#if defined(__gfx906__)
+        constexpr uint32_t v0 = 0x03020100u, v1 = 0x0C080604u, v2 = 0xFDFEFF00u, v3 = 0xF4F8FAFCu;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t qe = wv[j], qo = wv[j] >> 4;
+            const uint32_t el = __builtin_amdgcn_perm(v1, v0, qe & 0x07070707u);
+            const uint32_t ol = __builtin_amdgcn_perm(v1, v0, qo & 0x07070707u);
+            const uint32_t eh = __builtin_amdgcn_perm(v3, v2, qe & 0x07070707u);
+            const uint32_t oh = __builtin_amdgcn_perm(v3, v2, qo & 0x07070707u);
+            const uint32_t lo = __builtin_amdgcn_perm(eh, el, 0x03020100u | ((qe & 0x08080808u) >> 1));
+            const uint32_t hi = __builtin_amdgcn_perm(oh, ol, 0x03020100u | ((qo & 0x08080808u) >> 1));
+            d[2 * j]     = __builtin_amdgcn_perm(hi, lo, 0x05010400u);
+            d[2 * j + 1] = __builtin_amdgcn_perm(hi, lo, 0x07030602u);
+        }
+#else
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             d[2 * j] = (uint32_t)lut[wv[j] & 0xFF] | ((uint32_t)lut[(wv[j] >> 8) & 0xFF] << 16);
             d[2 * j + 1] = (uint32_t)lut[(wv[j] >> 16) & 0xFF] | ((uint32_t)lut[(wv[j] >> 24) & 0xFF] << 16);
         }
+#endif
 #pragma unroll
         for (int m = 0; m < kGemvMR; ++m) {
             if (m < mrows) {
@@ -1552,8 +1572,14 @@ __global__ void __launch_bounds__(256) k_hdf2_attn_part(const float* __restrict_
             s4[i] = ok ? s4[i] : -3.0e38f;
             tmax = fmaxf(tmax, s4[i]);
         }
+#if defined(__gfx906__)
+        tmax = fmaxf(tmax, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, tmax), 0xB1, 0xf, 0xf, false)));
+        tmax = fmaxf(tmax, __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, tmax), 0x4E, 0xf, 0xf, false)));
+        tmax = fmaxf(tmax, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, tmax), 0x101F)));
+#else
 #pragma unroll
         for (int o = 1; o < 8; o <<= 1) tmax = fmaxf(tmax, __shfl_xor(tmax, o, 32));
+#endif
         const float m_new = fmaxf(m_run, tmax);
         const float alpha = (m_run > -1.0e38f) ? __expf(m_run - m_new) : 0.0f;
         float lsum = 0.0f;
@@ -1563,8 +1589,14 @@ __global__ void __launch_bounds__(256) k_hdf2_attn_part(const float* __restrict_
             Ps[j][g + 8 * i] = pv;
             lsum += pv;
         }
+#if defined(__gfx906__)
+        lsum += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, lsum), 0xB1, 0xf, 0xf, false));
+        lsum += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, lsum), 0x4E, 0xf, 0xf, false));
+        lsum += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, lsum), 0x101F));
+#else
 #pragma unroll
         for (int o = 1; o < 8; o <<= 1) lsum += __shfl_xor(lsum, o, 32);
+#endif
         l_run = l_run * alpha + lsum;
         m_run = m_new;
 #pragma unroll
@@ -1643,7 +1675,7 @@ __global__ void __launch_bounds__(256) k_hdf2_head_logits(const uint8_t* __restr
         half_t s_h[7 * 2304];
         uint16_t s_bf[7 * 2304];
     };
-    __shared__ alignas(16) Lds u;
+    __shared__ __align__(16) Lds u;
     const int tot = n * D;
     if (fmt == 102) {
         for (int idx = tid; idx < tot; idx += 256) u.s_bf[idx] = f32_to_bf16(hid[idx]);
@@ -1769,6 +1801,27 @@ __global__ void __launch_bounds__(256) k_hdf2_tile_part(const float* __restrict_
             }
         }
         int wl = lane, wj = bj;
+#if defined(__gfx906__)
+        {
+#define DF2_TP_SWZ(M) do { \
+            const float ov = __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, bv), (M))); \
+            const int oi = __builtin_amdgcn_ds_swizzle(bi, (M)); \
+            const int ol = __builtin_amdgcn_ds_swizzle(wl, (M)); \
+            const int oj = __builtin_amdgcn_ds_swizzle(wj, (M)); \
+            if (hd_better(ov, oi, bv, bi)) { bv = ov; bi = oi; wl = ol; wj = oj; } \
+        } while (0)
+#define DF2_TP_DPP(D) do { \
+            const float ov = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, bv), (D), 0xf, 0xf, false)); \
+            const int oi = __builtin_amdgcn_mov_dpp(bi, (D), 0xf, 0xf, false); \
+            const int ol = __builtin_amdgcn_mov_dpp(wl, (D), 0xf, 0xf, false); \
+            const int oj = __builtin_amdgcn_mov_dpp(wj, (D), 0xf, 0xf, false); \
+            if (hd_better(ov, oi, bv, bi)) { bv = ov; bi = oi; wl = ol; wj = oj; } \
+        } while (0)
+            DF2_TP_SWZ(0x401F); DF2_TP_DPP(0x128); DF2_TP_SWZ(0x101F); DF2_TP_DPP(0x4E); DF2_TP_DPP(0xB1);
+#undef DF2_TP_SWZ
+#undef DF2_TP_DPP
+        }
+#else
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) {
             const float ov = __shfl_xor(bv, o, 32);
@@ -1777,6 +1830,7 @@ __global__ void __launch_bounds__(256) k_hdf2_tile_part(const float* __restrict_
             const int oj = __shfl_xor(wj, o, 32);
             if (hd_better(ov, oi, bv, bi)) { bv = ov; bi = oi; wl = ol; wj = oj; }
         }
+#endif
         if (lane == wl && wj >= 0 && wj < 16) alive &= ~(1u << wj);
         if (lane == 0) { w_val[warp * kTopK + k] = bv; w_id[warp * kTopK + k] = bi; }
     }
@@ -1923,13 +1977,35 @@ __global__ void __launch_bounds__(512) k_hdf2_select(const int32_t* __restrict__
             float bv = lane < kTopK ? sc_sh[lane] : -INFINITY;
             int32_t bi = my_id;
             const float my_sc = bv;
+#if defined(__gfx906__)
+            {
+#define DF2_SL_SWZ(M) do { \
+                const float ov = __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, bv), (M))); \
+                const int32_t oi = __builtin_amdgcn_ds_swizzle(bi, (M)); \
+                if (hd_better(ov, oi, bv, bi)) { bv = ov; bi = oi; } \
+            } while (0)
+#define DF2_SL_DPP(D) do { \
+                const float ov = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(__builtin_bit_cast(int, bv), (D), 0xf, 0xf, false)); \
+                const int32_t oi = __builtin_amdgcn_mov_dpp(bi, (D), 0xf, 0xf, false); \
+                if (hd_better(ov, oi, bv, bi)) { bv = ov; bi = oi; } \
+            } while (0)
+                DF2_SL_DPP(0x128); DF2_SL_SWZ(0x101F); DF2_SL_DPP(0x4E); DF2_SL_DPP(0xB1);
+#undef DF2_SL_SWZ
+#undef DF2_SL_DPP
+            }
+#else
 #pragma unroll
             for (int o = 8; o > 0; o >>= 1) {
                 const float ov = __shfl_xor(bv, o, 32);
                 const int32_t oi = __shfl_xor(bi, o, 32);
                 if (hd_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
             }
+#endif
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+            const int32_t win_id = __shfl(bi, 0, 64);
+#else
             const int32_t win_id = __shfl(bi, 0, 32);
+#endif
             const float top = hd_softcap(bv, cap);
             float m_ref = top, tail_term = 0.0f;
             const float m_t = tail[2 * r];

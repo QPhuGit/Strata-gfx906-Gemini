@@ -77,7 +77,7 @@ static int hip_grouped_arch_gen() {
         const char* g = p.gcnArchName;
         if (std::strncmp(g, "gfx120", 6) == 0) gen = 12;
         else if (std::strncmp(g, "gfx11", 5) == 0) gen = 11;
-        else if (std::strncmp(g, "gfx103", 6) == 0) gen = 10;
+        else if (std::strncmp(g, "gfx103", 6) == 0 || std::strncmp(g, "gfx906", 6) == 0) gen = 10;
         else gen = -1;
     } else {
         gen = -1;
@@ -675,7 +675,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_w1_r2(
     const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
     const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10,
     float* __restrict__ h) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx906__))
     using v2f16 = _Float16 __attribute__((ext_vector_type(2)));
     constexpr int ROWS = 4096, COLS = 768;
     const int it = blockIdx.y;
@@ -761,7 +761,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_w2_r2(
     const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
     const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
     const float* __restrict__ abuf, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx906__))
     using v2f16 = _Float16 __attribute__((ext_vector_type(2)));
     constexpr int ROWS = 768, COLS = 4096, KT = 512;
     const int it = blockIdx.y;
@@ -846,7 +846,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_w1_r2_sdot4(
     const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
     const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10,
     float* __restrict__ h) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx906__))
     constexpr int ROWS = 4096, COLS = 768, GM = 8, RW = 2;
     const int it = (int)blockIdx.y;
     if (it >= *ng) return;
@@ -962,7 +962,7 @@ __global__ void __launch_bounds__(256, 2) k_expert_w2_r2_sdot4(
     const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
     const int8_t* __restrict__ aq, const float* __restrict__ asc, const uint8_t* __restrict__ e8p,
     float* __restrict__ y) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx906__))
     constexpr int ROWS = 768, COLS = 4096, KT = 512, GM = 8, RW = 2;
     const int it = (int)blockIdx.y;
     if (it >= *ng) return;

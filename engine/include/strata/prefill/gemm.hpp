@@ -90,6 +90,8 @@ public:
     /// Contract: X_fp8 must be allocated and zero-padded to ((T + 15) & ~15) * K bytes; X_sf to ((T + 127) & ~127) * (((K/32)+3)&~3) bytes.
     bool bf16_mxfp8_prequant(const uint8_t* X_fp8, const uint8_t* X_sf, const uint16_t* W, float* Y,
                              int64_t T, int64_t N, int64_t K, int64_t ldy = 0, float beta = 0.0f);
+    void set_f16_no_widen(bool on) { f16_no_widen_ = on; if (on) f16_no_widen_hit_ = false; }
+    bool f16_no_widen_hit() const { return f16_no_widen_hit_; }
 
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
@@ -163,6 +165,8 @@ private:
 #endif  // STRATA_RTX30_CUDA
     size_t ws_bytes_ = 0;
     bool f16_io_ = false;
+    bool f16_no_widen_ = false;
+    bool f16_no_widen_hit_ = false;
     /// cuBLAS 12 answers the default FP16 algorithm of a few (N, K) shapes with CUBLAS_STATUS_INTERNAL_ERROR once
     /// another CUDA device in the process has initialized its context (issue #1650, Turing + Pascal).  A fixed
     /// algorithm (ALGO2) survives that state, but is markedly slower for the wide shapes, so only the shapes that

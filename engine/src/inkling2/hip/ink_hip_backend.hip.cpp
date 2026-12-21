@@ -25,6 +25,7 @@
 #include "ink_hip_df2.hip.h"
 #include "strata/core/ink_kv_rule.hpp"
 #include "strata/hip_uma_guard.hpp"
+#include "strata/core/ink_chunk.hpp"
 #include "strata/inkling2/inkling2_loop.hpp"
 #include "strata/platform/cgroup_mem.hpp"
 #include "strata/platform/commit.hpp"
@@ -1208,17 +1209,17 @@ public:
             dbg_hash_on_ = alloc_gpu_buffer(d_dbg_hash_, static_cast<size_t>(kTreeMaxM) * kDbgSlots * 8, mem_info_.is_uma) == hipSuccess;
         }
         // Initialize dynamic hipBLASLt Tensile runner (RDNA3/3.5/4; cleanly falls back on RDNA2 or missing DLL/SO)
-        (void)blaslt_.init(mem_info_.is_uma, mem_info_.gen);
+        (void)blaslt_.init(mem_info_.is_uma, mem_info_.gen, mem_info_.arch_name);
         blaslt_.warmup(mem_info_.is_uma, stream_);
         // M >= 8 unlocks hipBLASLt for B=8 DSpark verify, DSpark 3L drafter, and c=8..64 batching!
-        blaslt_min_m_ = 8;
+        blaslt_min_m_ = strata::hip_uma::is_amd_gfx9_arch(mem_info_.arch_name) ? 9 : 8;
         if (const char* ev = std::getenv("STRATA_HIPBLASLT_MIN_M")) {
             const int v = std::atoi(ev);
             if (v >= 1) blaslt_min_m_ = v;
         }
         // Fused zero-DRAM-write 2-launch INT8/FP16 WMMA Grouped-MoE beats unpack-once on both R9700 & Strix Halo
         // (10x less memory traffic, 300x fewer launches!). Keep unpack-once env-tunable via STRATA_HIPBLASLT_MOE_MIN_B.
-        blaslt_moe_min_b_ = 999999;
+        blaslt_moe_min_b_ = (strata::hip_uma::is_amd_gfx9_arch(mem_info_.arch_name) && blaslt_.ready()) ? 64 : 999999;
         if (const char* ev = std::getenv("STRATA_HIPBLASLT_MOE_MIN_B")) {
             const int v = std::atoi(ev);
             if (v >= 16) blaslt_moe_min_b_ = v;
@@ -1900,6 +1901,8 @@ public:
         const size_t n_dir = dir.size();
         expert_gpu_offset_.assign(n_dir, static_cast<size_t>(-1));
         expert_ram_bodies_.resize(n_dir);
+        expert_ram_ptr_.assign(n_dir, nullptr);
+        expert_ram_arena_.reset();
         expert_sf4_outer_.assign(n_dir, {1.0f, 1.0f});
 
         size_t vram_budget = 0;
@@ -2346,32 +2349,68 @@ public:
         }
         vram_experts_loaded_ = gpu_plan.size() + peer_gpu_plan.size();
         if (!ram_plan.empty()) {
+            size_t total_ram_aligned = 0;
+            std::vector<size_t> ram_offs(ram_plan.size(), 0);
+            for (size_t k = 0; k < ram_plan.size(); ++k) {
+                ram_offs[k] = total_ram_aligned;
+                total_ram_aligned += (dir[ram_plan[k]].body_bytes + 63u) & ~size_t(63u);
+            }
+            const bool use_pinned_arena = expert_ram_arena_.alloc(total_ram_aligned);
             if (model.kind == ModelSourceKind::Strata) {
-                for (uint16_t idx : ram_plan) {
-                    if (!model.rd.read_expert_body(idx, expert_ram_bodies_[idx], err)) return false;
-                    if ((dir[idx].gu_code_id == CODE_SF4 || dir[idx].dn_code_id == CODE_SF4) && expert_ram_bodies_[idx].size() >= 16) {
-                        float hdr[4];
-                        std::memcpy(hdr, expert_ram_bodies_[idx].data(), 16);
-                        expert_sf4_outer_[idx] = {hdr[0] / hdr[1], hdr[2] / hdr[3]};
+                std::vector<uint8_t> tmp;
+                for (size_t k = 0; k < ram_plan.size(); ++k) {
+                    const uint16_t idx = ram_plan[k];
+                    if (use_pinned_arena) {
+                        if (!model.rd.read_expert_body(idx, tmp, err)) return false;
+                        uint8_t* dst = expert_ram_arena_.base + ram_offs[k];
+                        std::memcpy(dst, tmp.data(), tmp.size());
+                        expert_ram_ptr_[idx] = dst;
+                        if ((dir[idx].gu_code_id == CODE_SF4 || dir[idx].dn_code_id == CODE_SF4) && tmp.size() >= 16) {
+                            float hdr[4]; std::memcpy(hdr, dst, 16);
+                            expert_sf4_outer_[idx] = {hdr[0] / hdr[1], hdr[2] / hdr[3]};
+                        }
+                    } else {
+                        if (!model.rd.read_expert_body(idx, expert_ram_bodies_[idx], err)) return false;
+                        if ((dir[idx].gu_code_id == CODE_SF4 || dir[idx].dn_code_id == CODE_SF4) && expert_ram_bodies_[idx].size() >= 16) {
+                            float hdr[4]; std::memcpy(hdr, expert_ram_bodies_[idx].data(), 16);
+                            expert_sf4_outer_[idx] = {hdr[0] / hdr[1], hdr[2] / hdr[3]};
+                        }
                     }
                 }
             } else {
                 bool ok = transcode::parallel_run(ram_plan.size(), tc_threads, [&](size_t k, std::string& lerr) -> bool {
                     const uint16_t idx = ram_plan[k];
-                    uint32_t dn_off = 0;
-                    uint8_t gu_c = 0, dn_c = 0;
-                    if (!read_expert_for_hip(idx, expert_ram_bodies_[idx], dn_off, gu_c, dn_c, lerr)) {
-                        return false;
-                    }
-                    if ((gu_c == CODE_SF4 || dn_c == CODE_SF4) && expert_ram_bodies_[idx].size() >= 16) {
-                        float hdr[4];
-                        std::memcpy(hdr, expert_ram_bodies_[idx].data(), 16);
-                        expert_sf4_outer_[idx] = {hdr[0] / hdr[1], hdr[2] / hdr[3]};
+                    uint32_t dn_off = 0; uint8_t gu_c = 0, dn_c = 0;
+                    if (use_pinned_arena) {
+                        std::vector<uint8_t> tmp;
+                        if (!read_expert_for_hip(idx, tmp, dn_off, gu_c, dn_c, lerr)) return false;
+                        uint8_t* dst = expert_ram_arena_.base + ram_offs[k];
+                        std::memcpy(dst, tmp.data(), tmp.size());
+                        expert_ram_ptr_[idx] = dst;
+                        if ((gu_c == CODE_SF4 || dn_c == CODE_SF4) && tmp.size() >= 16) {
+                            float hdr[4]; std::memcpy(hdr, dst, 16);
+                            expert_sf4_outer_[idx] = {hdr[0] / hdr[1], hdr[2] / hdr[3]};
+                        }
+                    } else {
+                        if (!read_expert_for_hip(idx, expert_ram_bodies_[idx], dn_off, gu_c, dn_c, lerr)) return false;
+                        if ((gu_c == CODE_SF4 || dn_c == CODE_SF4) && expert_ram_bodies_[idx].size() >= 16) {
+                            float hdr[4]; std::memcpy(hdr, expert_ram_bodies_[idx].data(), 16);
+                            expert_sf4_outer_[idx] = {hdr[0] / hdr[1], hdr[2] / hdr[3]};
+                        }
                     }
                     return true;
                 }, err);
                 if (!ok) return false;
             }
+            const bool pin_ok = use_pinned_arena && expert_ram_arena_.pin();
+            size_t ram_mx8 = 0, ram_sf4 = 0;
+            for (uint16_t idx : ram_plan) {
+                if (dir[idx].gu_code_id == CODE_MX8 || dir[idx].dn_code_id == CODE_MX8) ++ram_mx8;
+                else if (dir[idx].gu_code_id == CODE_SF4 || dir[idx].dn_code_id == CODE_SF4) ++ram_sf4;
+            }
+            std::fprintf(stderr, "[ink-hip] Hybrid RAM arena: %zu VRAM, %zu RAM (%.2f GiB, mx8=%zu sf4=%zu, pinned=%d)\n",
+                         vram_experts_loaded_, ram_plan.size(),
+                         static_cast<double>(total_ram_aligned) / 1073741824.0, ram_mx8, ram_sf4, pin_ok ? 1 : 0);
         }
         ram_experts_loaded_ = ram_plan.size();
         if (model.kind == ModelSourceKind::Strata && vram_experts_loaded_ + ram_experts_loaded_ < n_dir && max_exp_bytes > 0) {
@@ -2540,7 +2579,7 @@ public:
 
         // 4. Initialize GPU Paged KV pools & 48-Visit ShortConv BF16 pools
         const int kv_dim = c_.n_kv * c_.head_dim;
-        const int max_swa_pages = (swa_ring_ + kKvPageTokens - 1) / kKvPageTokens;
+        int max_swa_pages = (swa_ring_ + kKvPageTokens - 1) / kKvPageTokens;
         const int max_glob_pages = (max_ctx_ + kKvPageTokens - 1) / kKvPageTokens;
 
         // Post-load VRAM check (#6613 / #6621): auto-select FP8_E4M3 KV & cap max_prefill_chunk when remaining VRAM
@@ -2574,12 +2613,34 @@ public:
 #endif
                     ;
                 if (tight_vram) {
-                    const int tight_chunk = (post_free < (1536ULL << 20)) ? 256 : 512;
+                    const size_t fp16_stage_b = d_exp_w13_f16_.bytes + d_exp_w2_f16_.bytes;
+                    const int tight_chunk = (post_free + fp16_stage_b < (1536ULL << 20)) ? 256 : 512;
                     if (guard_.max_prefill_chunk > tight_chunk) {
                         guard_.max_prefill_chunk = tight_chunk;
                         std::fprintf(stderr,
                                      "[ink-hip] Capped max_prefill_chunk=%d (post-load free=%.0f MiB) to avoid batch scratch VRAM spike\n",
                                      tight_chunk, post_free / 1048576.0);
+                    }
+                } else if (opts.chunk_auto && hip_eff_chunk_ == 0 && !mem_info_.is_uma && !r9700_ && !halo_ &&
+                           vram_experts_loaded_ >= n_dir) {
+                    const char* env_ring_post = std::getenv("STRATA_INK_SWA_RING");
+                    if (!(env_ring_post && *env_ring_post)) {
+                        const double post_free_mib = static_cast<double>(post_free) / 1048576.0;
+                        const double kv_grow_mib   = static_cast<double>(fp16_kv_need) / 1048576.0;
+                        const int auto_ch = std::min(guard_.max_prefill_chunk,
+                                                     strata::core::ink_auto_chunk(post_free_mib, max_slots_, kv_grow_mib));
+                        if (auto_ch > opts.chunk) {
+                            const int win = std::max(1, c_.swa_win);
+                            const int ctx_cap = (std::max(max_ctx_, win) + kKvPageTokens - 1) / kKvPageTokens * kKvPageTokens;
+                            const int new_ring = ((win + auto_ch) + kKvPageTokens - 1) / kKvPageTokens * kKvPageTokens;
+                            swa_ring_ = std::max(win, std::min(new_ring, ctx_cap));
+                            swa_span_cap_ = (swa_ring_ > win && swa_ring_ < ctx_cap) ? (swa_ring_ - win) : 0;
+                            max_swa_pages = (swa_ring_ + kKvPageTokens - 1) / kKvPageTokens;
+                            hip_eff_chunk_ = auto_ch;
+                            std::fprintf(stderr,
+                                         "[ink-hip] Auto-selected prefill chunk=%d (post-load free=%.0f MiB, SWA KV ring=%d, span cap=%d, slots=%d; --chunk N overrides)\n",
+                                         hip_eff_chunk_, post_free_mib, swa_ring_, swa_span_cap_, max_slots_);
+                        }
                     }
                 }
                 // R9700 default-set VRAM guard: the big prefill chunk needs more scratch than the 512 one (measured 5.66 GiB at chunk 8192, one slot, 32K prompt: peak 26.21 against 20.55 GiB;
@@ -3683,7 +3744,7 @@ public:
         }
         int wsz = 32;
         (void)hipDeviceGetAttribute(&wsz, hipDeviceAttributeWarpSize, gpu0_id_);
-        if (wsz != 32) {
+        if (wsz != 32 && !(wsz == 64 && strata::hip_uma::is_amd_gfx9_arch(mem_info_.arch_name))) {
             std::fprintf(stderr, "[ink-hip] DFlash 2: needs a wave32 GPU (RDNA): no drafter\n");
             return;
         }
@@ -9714,6 +9775,25 @@ private:
                         kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
                         aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
                 }
+            } else if (is_contiguous_single_slot && B >= 32 && !exact_rows_ && c_.head_dim == 128 &&
+                       (mem_info_.gen == AmdGen::Rdna2 || mem_info_.gen == AmdGen::Unknown) &&
+                       !(std::getenv("STRATA_HIP_PREFILL_ATTN_FDOT2") && std::getenv("STRATA_HIP_PREFILL_ATTN_FDOT2")[0] == '0')) {
+                // General Non-WMMA Tiled GQA FlashAttention-2 Prefill (BQ=32, BKV=16, 8.5 KB LDS, v_dot2_f32_f16 + v_fma_mix_f32)
+                const dim3 fgrid(c_.n_head, (B + 31) / 32);
+                if (is_fp8) {
+                    k3_flash_swa_gqa_prefill_fdot2<true><<<fgrid, 256, 0, stream_>>>(
+                        q, gatea, rbias, sinks, batch.slot_ids[0], batch.pos[0],
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                        reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                        aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                } else {
+                    k3_flash_swa_gqa_prefill_fdot2<false><<<fgrid, 256, 0, stream_>>>(
+                        q, gatea, rbias, sinks, batch.slot_ids[0], batch.pos[0],
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                        aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                }
             } else if (B <= 4 || exact_rows_) {   // #6671: the one-token kernel for every verify row
                 // 2-Stage FlashDecoding Split-KV (96 blocks x 8 waves = 768 waves at B=1 -> saturates ALL CUs!)
                 float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
@@ -10896,8 +10976,8 @@ private:
                             int mi = eid_to_mx8[eid];
                             if (mi < 0) {
                                 const uint8_t* host_body = nullptr;
-                                if (!expert_ram_bodies_[dir_idx].empty()) {
-                                    host_body = expert_ram_bodies_[dir_idx].data();
+                                if (const uint8_t* rp = ram_body_ptr(dir_idx)) {
+                                    host_body = rp;
                                     hybrid_.prefetch_async(dir_idx, host_body, dir[dir_idx].body_bytes, false);
                                 } else if (cold_store_.is_open()) {
                                     int cslot = -1;
@@ -10930,8 +11010,8 @@ private:
                         int ji = eid_to_job[eid];
                         if (ji < 0) {
                             const uint8_t* host_body = nullptr;
-                            if (!expert_ram_bodies_[dir_idx].empty()) {
-                                host_body = expert_ram_bodies_[dir_idx].data();
+                            if (const uint8_t* rp = ram_body_ptr(dir_idx)) {
+                                    host_body = rp;
                                 hybrid_.prefetch_async(dir_idx, host_body, dir[dir_idx].body_bytes, is_core_repeat_candidate);
                             } else if (cold_store_.is_open()) {
                                 int cslot = -1;
@@ -15332,7 +15412,50 @@ private:
     std::vector<size_t> expert_gpu_offset_;
     std::vector<strata::artifact::StrataExpertEntry> adj_dir_;
     std::vector<uint8_t> expert_native_gguf_;
+    struct PinnedRamArena {
+        uint8_t* base = nullptr;
+        size_t   bytes = 0;
+        bool     pinned = false;
+        ~PinnedRamArena() { reset(); }
+        void reset() noexcept {
+            if (base) {
+                if (pinned) (void)hipHostUnregister(base);
+#ifdef _WIN32
+                _aligned_free(base);
+#else
+                std::free(base);
+#endif
+                base = nullptr; bytes = 0; pinned = false;
+            }
+        }
+        bool alloc(size_t n) noexcept {
+            reset();
+            if (n == 0) return true;
+            const size_t sz = (n + 4095u) & ~size_t(4095u);
+#ifdef _WIN32
+            base = static_cast<uint8_t*>(_aligned_malloc(sz, 4096));
+#else
+            if (posix_memalign(reinterpret_cast<void**>(&base), 4096, sz) != 0) base = nullptr;
+#endif
+            if (!base) return false;
+            bytes = sz;
+            return true;
+        }
+        bool pin() noexcept {
+            if (!base || bytes == 0 || pinned) return pinned;
+            pinned = (hipHostRegister(base, bytes, hipHostRegisterPortable) == hipSuccess);
+            if (!pinned) (void)hipGetLastError();
+            return pinned;
+        }
+    };
+    PinnedRamArena expert_ram_arena_;
+    std::vector<uint8_t*> expert_ram_ptr_;
     std::vector<std::vector<uint8_t>> expert_ram_bodies_;
+    const uint8_t* ram_body_ptr(size_t idx) const noexcept {
+        if (idx < expert_ram_ptr_.size() && expert_ram_ptr_[idx]) return expert_ram_ptr_[idx];
+        if (idx < expert_ram_bodies_.size() && !expert_ram_bodies_[idx].empty()) return expert_ram_bodies_[idx].data();
+        return nullptr;
+    }
     InkColdStore cold_store_;
     uint64_t cold_gen_ = 1;
     std::vector<std::pair<float, float>> expert_sf4_outer_;

@@ -25,7 +25,7 @@ __device__ __forceinline__ int dp4a(int a, int b, int c) {
     // both packed operands signed to preserve CUDA __dp4a semantics; keep the
     // portable path for other HIP compilers/targets.
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
-#elif (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)) && __has_builtin(__builtin_amdgcn_sdot4)
+#elif (defined(__gfx906__) || defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__)) && __has_builtin(__builtin_amdgcn_sdot4)
     // RDNA2 has no sudot4 (that is gfx11+), but it has the plain signed v_dot4_i32_i8 (dot1-insts): the same
     // signed x signed byte products accumulated modulo 2^32, no clamp.
     return __builtin_amdgcn_sdot4(a, b, c, false);
@@ -107,9 +107,54 @@ __device__ __forceinline__ void syncwarp(uint32_t mask = 0xffffffffu) {
 }
 #endif
 
+#if defined(__gfx906__) && !defined(STRATA_GFX906_DPP_SHFL)
+#define STRATA_GFX906_DPP_SHFL 1
+#endif
+#if defined(__gfx906__) && STRATA_GFX906_DPP_SHFL
+template <int CTRL>
+__device__ __forceinline__ int dpp_i32_gfx906(int v) {
+    return __builtin_amdgcn_update_dpp(0, v, CTRL, 0xf, 0xf, false);
+}
+__device__ __forceinline__ int xor_i32_gfx906(int v, int m) {
+    if (m == 1) return dpp_i32_gfx906<0xb1>(v);
+    if (m == 2) return dpp_i32_gfx906<0x4e>(v);
+    if (m == 4) {
+        const int dn = dpp_i32_gfx906<0x124>(v);
+        const int up = dpp_i32_gfx906<0x12c>(v);
+        return (__lane_id() & 4u) ? dn : up;
+    }
+    if (m == 8) return dpp_i32_gfx906<0x128>(v);
+    return __builtin_amdgcn_ds_swizzle(v, 0x1f | (16 << 10));
+}
+#endif
+
 template <typename T>
 __device__ __forceinline__ T shfl_xor_sync(uint32_t mask, T value, int lane_mask, int width = 32) {
     require_full_wave_mask(mask);
+#if defined(__gfx906__) && STRATA_GFX906_DPP_SHFL
+    if (__builtin_constant_p(lane_mask) && __builtin_constant_p(width) &&
+        (lane_mask == 1 || lane_mask == 2 || lane_mask == 4 || lane_mask == 8 || lane_mask == 16) &&
+        lane_mask < width && width <= 64 && (width & (width - 1)) == 0) {
+        if constexpr (sizeof(T) == 4 && __is_trivially_copyable(T)) {
+            int bits;
+            __builtin_memcpy(&bits, &value, 4);
+            bits = xor_i32_gfx906(bits, lane_mask);
+            T out;
+            __builtin_memcpy(&out, &bits, 4);
+            return out;
+        } else if constexpr (sizeof(T) == 8 && __is_trivially_copyable(T)) {
+            int lo, hi;
+            __builtin_memcpy(&lo, reinterpret_cast<const char*>(&value), 4);
+            __builtin_memcpy(&hi, reinterpret_cast<const char*>(&value) + 4, 4);
+            lo = xor_i32_gfx906(lo, lane_mask);
+            hi = xor_i32_gfx906(hi, lane_mask);
+            T out;
+            __builtin_memcpy(reinterpret_cast<char*>(&out), &lo, 4);
+            __builtin_memcpy(reinterpret_cast<char*>(&out) + 4, &hi, 4);
+            return out;
+        }
+    }
+#endif
     return __shfl_xor(value, lane_mask, width);
 }
 
@@ -133,7 +178,12 @@ __device__ __forceinline__ T shfl_sync(uint32_t mask, T value, int source_lane, 
 
 __device__ __forceinline__ unsigned ballot_sync(uint32_t mask, int predicate) {
     require_full_wave_mask(mask);
+#if defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE == 64
+    const unsigned long long b = __ballot(predicate);
+    return static_cast<unsigned>((__lane_id() >= 32) ? (b >> 32) : b);
+#else
     return static_cast<unsigned>(__ballot(predicate));
+#endif
 }
 
 }  // namespace strata::hip_compat

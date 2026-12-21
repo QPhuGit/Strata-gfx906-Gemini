@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace ncx {
@@ -22,6 +23,9 @@ public:
     }
 
     static bool supported(int dev) {
+        if (const char* ev = std::getenv("STRATA_HIP_VMM"); ev != nullptr && ev[0] == '0') return false;
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, dev) == hipSuccess && std::strncmp(prop.gcnArchName, "gfx906", 6) == 0) return false;
         int v = 0;
         if (hipDeviceGetAttribute(&v, hipDeviceAttributeVirtualMemoryManagementSupported, dev) != hipSuccess || !v) return false;
         static int ok = -1;

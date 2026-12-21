@@ -9,7 +9,7 @@
 // HIP streaming (non-temporal) 16-byte load: native v4u32 on gfx12 (global_load_b128 nt), 4 x uint32_t on gfx11/gfx103x
 // to avoid LLVM vector nontemporal lowering hazards on RDNA2/RDNA3.
 __device__ __forceinline__ uint4 ncx_ldcs_u4(const uint4* p) {
-#if defined(__GFX12__)
+#if defined(__GFX12__) || (defined(__gfx906__) && !defined(NCX_G906_SCALAR_LDCS))
     typedef unsigned int ncx_u32x4 __attribute__((ext_vector_type(4)));
     const ncx_u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const ncx_u32x4*>(p));
     return make_uint4(v.x, v.y, v.z, v.w);
@@ -233,10 +233,22 @@ __device__ __forceinline__ uint32_t sign_mask4(uint32_t s4) { return ((s4 * 0x00
 __device__ __forceinline__ uint32_t neg_bytes(uint32_t mag, uint32_t m) { return __vsub4(mag ^ m, m); }
 // 4 E2M1 nibbles (low 16 bits of nb) -> 4 signed int8 holding 2 x value
 __device__ __forceinline__ uint32_t e2m1x2_4(uint32_t nb) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+    // 100% bit-exact 4 x (2*E2M1) int8 unpack via native v_perm_b32 (zero __byte_perm / __vsub4 SWAR)
+    const uint32_t b = __builtin_amdgcn_perm(0u, nb, 0x01010000u);
+    const uint32_t sel = (b & 0x000F000Fu) | ((b >> 4) & 0x0F000F00u);
+    const uint32_t sel_mag = sel & 0x07070707u;
+    const uint32_t mag = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, sel_mag);
+    const uint32_t neg = __builtin_amdgcn_perm(0xF4F8FAFCu, 0xFDFEFF00u, sel_mag);
+    const uint32_t s = (sel >> 3) & 0x01010101u;
+    const uint32_t m = (s << 8) - s;
+    return (mag & ~m) | (neg & m);
+#else
     const uint32_t mag = __byte_perm(0x03020100u, 0x0C080604u, nb & 0x7777u);
     const uint32_t s = (nb >> 3) & 0x1111u;
     const uint32_t m = ((s & 1u) | ((s << 4) & 0x100u) | ((s << 8) & 0x10000u) | ((s << 12) & 0x1000000u)) * 0xFFu;
     return neg_bytes(mag, m);
+#endif
 }
 // lane contribution of one 256-weight superblock slice: x given as two int32 (8 int8) and the float scale of its 64-group
 __device__ __forceinline__ float sb_dot_q(int code, const SbRaw& r, int xq0, int xq1, float xs) {

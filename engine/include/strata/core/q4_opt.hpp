@@ -14,7 +14,7 @@
 
 #include <cstdlib>
 
-#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/r9700_q4.hpp"
 #if defined(STRATA_Q4_OPT) && defined(STRATA_HALO_Q4_BUILD)
@@ -26,7 +26,7 @@ namespace strata::core {
 
 #if defined(STRATA_Q4_OPT)
 inline bool q4_opt_enabled() {
-#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
     // The HIP q4_lite build defines STRATA_Q4_OPT only so the STRATA_RDNA23 cards (RX 7900 XT, RX 6700 XT) can take these paths: on HIP they are on
     // only where rdna23_active() says so, and STRATA_Q4_OPT=0 switches them off there.  Every other AMD card runs what a build without the macro ran
     // (0.1.75.1), whatever STRATA_Q4_OPT says; the compile-time-only sites (native_bf16.cu, verify_kernels.cu) ask this through their `fast` bits.
@@ -56,7 +56,7 @@ constexpr bool q4_opt_enabled() { return false; }
 /// not under STRATA_HALO_Q4_EXACT=1, and under STRATA_Q4_ARCH=1 not under STRATA_Q4_ARCH_EXACT=1 / STRATA_EXACT=1
 #if defined(STRATA_Q4_OPT) && defined(STRATA_HALO_Q4_BUILD)
 inline bool q4_opt_lossy() { return q4_opt_enabled() && !halo_q4_exact() && !r9700_q4_exact() && !(q4_arch_enabled() && q4_arch_exact()); }
-#elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
+#elif defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906)
 inline bool q4_opt_lossy() { return q4_opt_enabled() && !r9700_q4_exact() && !(q4_arch_enabled() && q4_arch_exact()); }
 #else
 inline bool q4_opt_lossy() { return q4_opt_enabled() && !(q4_arch_enabled() && q4_arch_exact()); }

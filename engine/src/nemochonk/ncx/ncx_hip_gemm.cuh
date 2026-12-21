@@ -18,7 +18,7 @@
 #define NCX_HIP_HAVE_I8_WMMA 1
 #endif
 
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__))
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || defined(__gfx906__))
 #define NCX_HIP_HAVE_FDOT2 1
 #endif
 
@@ -726,7 +726,7 @@ static int hip_arch_gen() {
         const std::string g = p.gcnArchName;
         if (g.rfind("gfx120", 0) == 0) g_hip_arch_gen = 12;
         else if (g.rfind("gfx11", 0) == 0) g_hip_arch_gen = 11;
-        else if (g.rfind("gfx103", 0) == 0) g_hip_arch_gen = 10;
+        else if (g.rfind("gfx103", 0) == 0 || g.rfind("gfx906", 0) == 0) g_hip_arch_gen = 10;
         else g_hip_arch_gen = -1;
     } else {
         g_hip_arch_gen = -1;
