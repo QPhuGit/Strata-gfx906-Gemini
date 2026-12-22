@@ -611,7 +611,96 @@ __global__ void __launch_bounds__(512, 2) k_mqa_prefill_whole_row_portable(
 
     __shared__ __align__(16) uint4 s_k[8][32];
     __shared__ __align__(16) uint4 s_v[8][32];
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__) && !defined(NCX_G906_NO_MQA_FDOT2)
+    __shared__ int s_valid[8];
+    using v2f16 = _Float16 __attribute__((ext_vector_type(2)));
+    const uint4 qb = *reinterpret_cast<const uint4*>(q + (size_t)th * 256 + lane * 8);
+    const __nv_bfloat16* qp = reinterpret_cast<const __nv_bfloat16*>(&qb);
+    v2f16 qh[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float q0 = fminf(fmaxf(__bfloat162float(qp[2 * i]) * 0.0625f, -65504.0f), 65504.0f);
+        const float q1 = fminf(fmaxf(__bfloat162float(qp[2 * i + 1]) * 0.0625f, -65504.0f), 65504.0f);
+        qh[i] = v2f16{(_Float16)q0, (_Float16)q1};
+    }
 
+    float m_max = -3.402823466e+38f;
+    float l_sum = 0.0f;
+    float a[8] = {};
+
+    const int is_v = tid >> 8;
+    const int ld_tk = (tid >> 5) & 7;
+    const int ld_d8 = tid & 31;
+
+    for (int base = 0; base < kv_len; base += 8) {
+        const int cnt = min(8, kv_len - base);
+        int kv_pos = -1;
+        if (ld_tk < cnt) kv_pos = sp_row ? sp_row[base + ld_tk] : (base + ld_tk);
+        if (tid < 8) {
+            s_valid[tid] = (tid < cnt) ? (sp_row ? (sp_row[base + tid] >= 0 ? 1 : 0) : 1) : 0;
+        }
+        if (kv_pos >= 0) {
+            if (!is_v) {
+                const uint4 kb = *reinterpret_cast<const uint4*>(k_cache + (size_t)kv_pos * 256 + ld_d8 * 8);
+                const __nv_bfloat16* kp = reinterpret_cast<const __nv_bfloat16*>(&kb);
+                v2f16 kh[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const float k0 = fminf(fmaxf(__bfloat162float(kp[2 * i]), -65504.0f), 65504.0f);
+                    const float k1 = fminf(fmaxf(__bfloat162float(kp[2 * i + 1]), -65504.0f), 65504.0f);
+                    kh[i] = v2f16{(_Float16)k0, (_Float16)k1};
+                }
+                uint4 kh_u4;
+                __builtin_memcpy(&kh_u4, kh, 16);
+                s_k[ld_tk][ld_d8] = kh_u4;
+            } else {
+                s_v[ld_tk][ld_d8] = *reinterpret_cast<const uint4*>(v_cache + (size_t)kv_pos * 256 + ld_d8 * 8);
+            }
+        }
+        __syncthreads();
+
+        float dots[8];
+        float tile_max = -3.402823466e+38f;
+        #pragma unroll
+        for (int tk = 0; tk < 8; ++tk) {
+            if (tk < cnt && s_valid[tk]) {
+                const uint4 kb = s_k[tk][lane];
+                v2f16 kh[4];
+                __builtin_memcpy(kh, &kb, 16);
+                float dot = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) dot = __builtin_amdgcn_fdot2(qh[i], kh[i], dot, false);
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+                dots[tk] = dot;
+                tile_max = fmaxf(tile_max, dot);
+            } else {
+                dots[tk] = -3.402823466e+38f;
+            }
+        }
+
+        if (tile_max > -3.0e38f) {
+            const float nm = fmaxf(m_max, tile_max);
+            const float alpha = (m_max <= -3.0e38f) ? 0.0f : expf(m_max - nm);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) a[i] *= alpha;
+            l_sum *= alpha;
+            m_max = nm;
+
+            #pragma unroll 1
+            for (int tk = 0; tk < cnt; ++tk) {
+                if (dots[tk] <= -3.0e38f) continue;
+                const float pr = expf(dots[tk] - nm);
+                l_sum += pr;
+                const uint4 vb = s_v[tk][lane];
+                const __nv_bfloat16* vp = reinterpret_cast<const __nv_bfloat16*>(&vb);
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) a[i] = fmaf(pr, __bfloat162float(vp[i]), a[i]);
+            }
+        }
+        __syncthreads();
+    }
+#else
     const uint4 qb = *reinterpret_cast<const uint4*>(q + (size_t)th * 256 + lane * 8);
     const __nv_bfloat16* qp = reinterpret_cast<const __nv_bfloat16*>(&qb);
     float qv[8];
@@ -661,6 +750,7 @@ __global__ void __launch_bounds__(512, 2) k_mqa_prefill_whole_row_portable(
         }
         __syncthreads();
     }
+#endif
 
     const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
     __nv_bfloat16 ob[8];

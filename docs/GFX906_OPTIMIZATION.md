@@ -1,6 +1,6 @@
 # Strata-gfx906-Gemini: General AMD HIP & Vega 20 (`gfx906`) + AVX2 Optimization Guide
 
-> - **Upstream Base:** Strata `v0.2.36.1` / Release `v2.5.0` (`strata-nemochonk 0.1.88` + `strata 0.1.88` + `strata-q4` / `strata-q4-gguf 0.1.88` One-Engine + `strata-inkling 0.1.83` + `strata-vision(-hip)` + `strata-topo`, Bare-Metal & Docker ROCm 7.14 + Ubuntu 24.04)
+> - **Upstream Base:** Strata `v0.2.36.1` / Release `v2.5.1` (`strata-nemochonk 0.1.88` + `strata 0.1.88` + `strata-q4` / `strata-q4-gguf 0.1.88` One-Engine + `strata-inkling 0.1.83` + `strata-vision(-hip)` + `strata-topo`, Bare-Metal & Docker ROCm 7.14 + Ubuntu 24.04)
 > - **Optimization Authors:** Gemini Argon and Neon
 > - **Target Hardware:** General AMD HIP GPUs with dedicated Vega 20 (`gfx906`: Radeon Pro VII / Radeon VII / Instinct MI50 16 GB & 32 GB / MI60) Wave64 DLOPS + x86_64 AVX2-only CPUs (e.g., Dual Intel Xeon E5-2673 v4 Broadwell-EP)
 > - **Quality Guarantee:** **Zero Quality Degradation / 100% Bitwise Parity** — verified with `22/22` CTest parity suites (`0 failures`), `ink_hip_test`, `--selfcheck --verify-hash`, and `DFlash 2` `--spec-check` (`RESULT: identical`, `max|dlogit| = 0`).
@@ -18,7 +18,7 @@
 
 ---
 
-## What Is Patched in This Unified Fork (`v0.2.36.1` / `v2.5.0` — History from `v2.2.0+`)
+## What Is Patched in This Unified Fork (`v0.2.36.1` / `v2.5.1` — History from `v2.2.0+`)
 
 ### Part A: `strata-inkling 0.1.73` (originally ported on `0.1.70`) (Inkling-2-Mini + DFlash 2, `engine/src/inkling2/hip/` & `hip_uma_guard.hpp`)
 - **Unified CMake & ROCm Clang Compatibility:** Wired `STRATA_HIP_GFX906=ON` so `strata` and `strata-inkling` build together cleanly without searching for `nvcc`, normalized `__shared__ alignas(` -> `__shared__ __align__(`, and exposed `ink_hip_test` + `ink_hip_gguf_types_test` + `ink_host_sk_test`.
@@ -285,6 +285,18 @@ With `strata::core::ink_auto_chunk` (automatic `chunk=2048`, `SWA KV ring=3072` 
   - **Throughput (`spec2` + `DMTP-5` + `NCX_HIP_LDS_TB=1`, `3/3` prompts `100%` identical):** **`53.9 tok/s`** plain -> **`77.4 tok/s`** **`DMTP-5`** (**`×1.44`**, `short_gcd` **`84.4 tok/s`**, `ctx_2k` **`83.9 tok/s`**, `code_ring` **`70.0 tok/s`**, `tau=2.22`, `draft=2.02 ms/cycle`); **`374.6 tok/s`** 4K prefill (`2.65x` faster `golden` 2K prefill vs float ref: `20.4 s -> 7.7 s`). *(Further prefill optimization planned for `v2.5.1`.)*
   - **`ncx golden` Quality Audit (`2,126` teacher-forced positions):** Repeatability `x8_sdot4a` vs `x8_sdot4b`: **`2126/2126` (`100.00%` bitwise exact, `0` bit flips, `KL = 0.000000`)**. vs float `ref`: **`99.67%` Top-1**, **`KL mean = 0.000417` / `p99 = 0.007338` / `max = 0.091951`**.
   - **Vision GPU (`NemoChonk-Nano-95B-A7B-Vision.strata`):** `224×224` PNG -> `64` `[IMG]` tokens on MI50 GPU in `1.340 s` (`1.72 GiB` VRAM, `0` spills), accurately identifying image content.
+
+#### Release `v2.5.1` Verified on MI50 32 GB (`strata-nemochonk 0.1.88` Phase 3A–3D Prefill Overdrive: `823.8 tok/s` @ 4K, `928.3 tok/s` @ 16K & Unified X8 DMTP-5 `78.5 tok/s`)
+- **Phase 3A — 53 TOPS `sdot4` Trunk Prefill GEMM (`ncx_hip_gemm.cuh`):** Added full-Wave64 `k_hip_xq_i8_w64` (`256` threads, `22–28` VGPR, `Occ=9–10`) and zero-bank-conflict double-buffered `64×64×64` `k_gemm_sdot4_64_g906` (`STRIDE=66`, `2× ds_read_b64`, `GRP=8` L2 swizzle, `0 B` scratch, `78–81` VGPR, `Occ=3`, supporting both `DC_S8` & `DC_S4`; `NCX_G906_PP_SDOT4=0` falls back to `fdot2`). Cut `g_in` **`2.01x`** (`0.300 -> 0.149 ms/tok`, **`24.45 TOPS`** effective), `ffn_dense` `1.93x`, and `mixer_dsa` `1.90x`.
+- **Phase 3B & 3C — Bucketed Double-Buffered 2D-Tiled `sdot4` Grouped MoE (`ncx_expert_grouped_hip.inc`, `ncx_expert_grouped.inc`):** Added `k_zq_g906` (`192` threads, `20` VGPR, `Occ=10` — eliminates `256x` redundant W1 quantization) and bucketed `k_expert_w1/w2_g906_2d<16|32|64>` (`0 B` scratch, hoisted double-buffered `MX4` loop, `g906_exp_blob` `global_load`, `0`-LDS `v_perm_b32` `MX4`/`S3_K` unpack, `R_SUBS=2` halving W1 empty grid blocks, plus `d.base == nullptr` skip in `k_expert_act_q8_hip`; `NCX_G906_MOE_2D=0` falls back). Cut `x_w1 + x_w2` **`2.68x`** (`1.275 -> 0.475 ms/tok`).
+- **Phase 3C — Full-Wave64 GDP Prefill Scan (`ncx_gdp_prefill.cuh`):** Added `k_gdp_scan_strided_w64` (`dim3(H, 16), 64` threads = full Wave64, `48` VGPR, `Occ=5`, `0 B` LDS, `0 B` scratch, default on `gfx906`), eliminating 50% wasted Wave64 lanes and `22.5 KB` LDS occupancy bottleneck. Cut `g_fast_pp` **`3.92x`** (`0.564 -> 0.143 ms/tok`).
+- **Phase 3D — FP16 Tensile `bf16_linear` (`nc_kernels.cu`) & `fdot2` Tile-Max MQA (`ncx_dsa_prefill.cuh`):** Routed `nc_bf16_linear` / `nc_bf16_linear_f32` (`M > 8`) on `gfx906` away from emulated BF16 (`0.75 TFLOPS`) to clamped FP16 Tensile (`CUDA_R_16F` + `CUBLAS_COMPUTE_32F`, `MC=1024`, `NCX_G906_BF16_F16=0` opts out), cutting `moe_router` `-25%`, `dsa_idx` `-16%`, `moe_norm_up` `-42%`; upgraded `k_mqa_prefill_whole_row_portable` on `gfx906` to `fdot2` Q·K + 8-token tile-max online softmax (`47` VGPR, `Occ=5`, `0 B` scratch), cutting `dsa_mqa` `-23.4%` (`0.124 -> 0.095 ms/tok`).
+- **Unified X8 Lossless DMTP-5 (`ncx_hip_trunk.cuh`):** Defaulted `NCX_HIP_LDS_X16=0` across `M = 1..8` on `gfx906`, added full-Wave64 `k_dm_prep_i8_w64` (`256` threads) and automatic `RW=2` for LM Head (`N >= 65536`), restoring **`3/3` `100%` identical** `spec2` outputs (`EXIT_CODE=0`) while raising DMTP-5 speed to **`78.5 tok/s`**.
+- **MI50 32 GB Verification (`NemoChonk-Nano-95B-A7B-Ultra.strata` `47.22 GiB`, `20` AVX2 threads, `patches/v2.5.1-v0.2.36.1.patch`):**
+  - **Prefill (`2.24x` vs `v2.5.0`):** **`823.8 tok/s`** @ 4K (`4.97 s` with `NCX_PROF=1`, `--ctx 8192`, total GPU `2.681 -> 1.180 ms/tok`), **`928.3 tok/s`** @ 16K (`17.65 s`, `--ctx 20480` — `97.1%` of RDNA4 R9700 `956 tok/s` without WMMA/MFMA!), `725.7 tok/s` @ 4K (`--ctx 20480`), plain decode **`54.16 tok/s`** (`0` SSD reads).
+  - **`spec2` (`DMTP-5`, `EXIT_CODE=0`, `3/3` identical):** **`78.5 tok/s`** total (**`×1.60`**, `ctx_2k` **`85.1 tok/s`**, `short_gcd` **`81.4 tok/s`**, `code_ring` **`73.3 tok/s`**, `T3=26.02 ms`, `T4=30.10 ms`).
+  - **`ncx golden` (`2,126` positions):** Repeatability **`2126/2126` (`100.00%` bitwise exact, `0` bit flips, `KL = 0.000000`)**; vs float `ref`: **`99.72%` Top-1** (`+0.05%` vs `v2.5.0`), **`KL mean = 0.000434` / `max = 0.085756`**.
+  - **`nc_unit_test` & `Vision.strata` GPU:** `ALL UNIT TESTS: PASS`; `Vision.strata` `rc=0` (`1.369 s` @ `224×224`).
 
 ## Environment Variables Reference (`STRATA_*` on AMD `gfx906`)
 

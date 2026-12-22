@@ -365,7 +365,7 @@ inline ArchConfig arch_table(ArchClass c) {
             k.shortcut_overlap = false; // MI50 A/B: overlap regressed 2K PP 304.9 -> 264.3, decode 51.24 -> 49.93
             k.direct_pin = false;
             k.measured = true;
-            k.source = "AMD Instinct MI50 32 GB (gfx906, Vega 20 Wave64): 0-spill v_perm MX4/S3 sdot4 (381 GB/s), hip q8h x8 (763 GB/s), LDS TB=8, DMTP-5 77.4 tok/s";
+            k.source = "AMD Instinct MI50 32 GB (gfx906, Vega 20 Wave64): 0-spill sdot4 Trunk+2D MoE (824/928 tok/s 4K/16K PP), w64 GDP, fdot2 MQA, Unified X8 DMTP-5 78.5 tok/s";
             break;
         case ArchClass::HOPPER: k.expert_i8 = 2; k.source = "COPY of BW-big (PRO 6000), not measured (no Hopper lane); dp4a experts"; break;
         default: k.source = "unknown class: PRO 6000 defaults"; break;

@@ -2,14 +2,14 @@
 
 > **Model Prep & Ready-to-Use Configs:** See [**`docs/USER_GUIDE_GFX906.md`**](USER_GUIDE_GFX906.md) for step-by-step setup of `Qwen4-35B-A3B GSQ-RCO IQ3_S` (`111.7 tok/s` Exact MTP, `964 / 1,266 tok/s` prefill via the bundled unified `Qwen3.8 + Qwen4` `rocBLAS 5.5` table and patched `mtp_qwen4_rt.py`), `Qwen4 .strata`, `Qwen3.8-Flash-Next`, and `Inkling-2-Mini v2`.
 
-Official container guide for running and manually building **Strata-gfx906-Gemini `v2.5.0` (Strata `v0.2.36.1` / Engine `0.1.88`)** on **AMD Vega 20 (`gfx906`)** GPUs:
+Official container guide for running and manually building **Strata-gfx906-Gemini `v2.5.1` (Strata `v0.2.36.1` / Engine `0.1.88`)** on **AMD Vega 20 (`gfx906`)** GPUs:
 - **Supported GPUs:** AMD Instinct MI50 16 GB / 32 GB, Instinct MI60 32 GB, Radeon VII, Radeon Pro VII.
 - **Ultra-Slim Footprint:** Slim `ubuntu:24.04` + **ROCm 7.14** (`librocblas 5.5` + `HIP 7.14`).
 - **Ships All 4 Unified Engines + Diagnostics (`/usr/local/bin/`) — `0` Active VGPR Spills:**
 
-| Binary | Target Model / Format | Key MI50 32 GB (`gfx906`) Features & Verification (`v0.2.36.1` / `v2.5.0`) |
+| Binary | Target Model / Format | Key MI50 32 GB (`gfx906`) Features & Verification (`v0.2.36.1` / `v2.5.1`) |
 | --- | --- | --- |
-| `strata-nemochonk` (`0.1.88`) | `NemoChonk-Nano-95B-A7B` (`.strata v3.1` + `DMTP-5` + GPU `Vision`) | **NEW Wave64 `gfx906` port (`ArchClass::GFX906`):** `0` active spills, `v_perm_b32` `MX4`/`S3_K` (`381 GB/s`), `hip q8h x8` (`763 GB/s` LM Head), `MPOL_LOCAL` `#4867`: **`53.9 tok/s`** plain, **`77.4 tok/s`** **`DMTP-5`** (`×1.44`, peak `84.4 tok/s`, `3/3` identical), **`374.6 tok/s`** 4K prefill, `golden` `99.67%` Top-1 / `KL 0.000417`, GPU `Vision.strata` PASS. |
+| `strata-nemochonk` (`0.1.88`) | `NemoChonk-Nano-95B-A7B` (`.strata v3.1` + `DMTP-5` + GPU `Vision`) | **Wave64 `gfx906` (`ArchClass::GFX906`, `v2.5.1` Prefill Overdrive):** `0` active spills, 53 TOPS `sdot4` Trunk+2D MoE, w64 GDP, `fdot2` MQA, Unified X8, `MPOL_LOCAL` `#4867`: **`823.8 tok/s`** @ 4K & **`928.3 tok/s`** @ 16K prefill, **`78.5 tok/s`** **`DMTP-5`** (`×1.60`, peak `85.1 tok/s`, `3/3` identical), `golden` `99.72%` Top-1 / `KL 0.000434`, GPU `Vision.strata` PASS. |
 | `strata-q4` / `strata-q4-gguf` (`0.1.88`) | `Qwen4-35B-A3B` **One-Engine** (`.strata`, `GSQ-RCO`, `UD` + `MTP` / `DFlash 2` / 2-step `Loop`) | Compiled with `-DSTRATA_GEOMETRY=q4_lite -DSTRATA_Q4S=ON`, `0`-spill `q4s_expert.cu` (`0 ULP`), `4995/4995` Decode exact parity (`KL=0.000000`), `252/252` verified `rocBLAS 5.5` tuning (`+53–65%` prefill). |
 | `strata` (`0.1.88`) | `Qwen3.8-Flash-Next` (`IQ3_S` / `Q4_K` / `UD-Q4_K_XL`) | `flash_next` geometry; **100% Bitwise-Exact default** (`5/5` core parity PASS, `0` spills) + opt-in **`STRATA_G906_FAST_RO=1`**. |
 | `strata-inkling` (`0.1.83`) | `Inkling-2-Mini v2` (`.strata` / `IQ3_S.gguf` + `DFlash 2`) | Tiled `fdot2` FlashAttn, VRAM-aware `ink_auto_chunk`, bundled `gfx906-inkling-hss-5.5.0.txt` — `24/24` `ink_*_test` + `ink_hip_test` + `--selfcheck PASS`. |
@@ -117,7 +117,7 @@ docker run --rm $NUMA_FLAGS \
 *(Serve `GSQ-RCO`, `UD`, or converted `.strata` tiers via `--config /config/active.json` pointing `"exe"` to `/usr/local/bin/strata-q4` or `/usr/local/bin/strata-q4-gguf`.)*
 
 ### 1.7 Run NemoChonk-Nano-95B-A7B (`strata-nemochonk 0.1.88` + `DMTP-5` + GPU `Vision`)
-On MI50 32 GB + 64–96 GB RAM, `NemoChonk-Nano-95B-A7B-Ultra.strata` (`47.22 GiB`) holds ~59% hot experts in VRAM and the remaining ~41% in pinned RAM (`0` SSD reads), reaching **`77.4 tok/s`** with `DMTP-5` (`84.4 tok/s` peak):
+On MI50 32 GB + 64–96 GB RAM, `NemoChonk-Nano-95B-A7B-Ultra.strata` (`47.22 GiB`) holds ~59% hot experts in VRAM and the remaining ~41% in pinned RAM (`0` SSD reads), reaching **`78.5 tok/s`** with `DMTP-5` (`85.1 tok/s` peak, `3/3` identical) and **`823.8 / 928.3 tok/s`** 4K/16K prefill:
 ```bash
 docker run --rm $NUMA_FLAGS \
   --device=/dev/kfd --device=/dev/dri \
@@ -146,9 +146,9 @@ Uses `STRATA_PORTABLE=ON` (`-DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGM
 DOCKER_BUILDKIT=1 docker build \
   -f tools/docker/gfx906/Dockerfile \
   --build-arg STRATA_COMMIT="$(git rev-parse HEAD)" \
-  --build-arg STRATA_VERSION="v2.5.0" \
+  --build-arg STRATA_VERSION="v2.5.1" \
   --build-arg STRATA_PORTABLE=ON \
-  -t qphu/strata-gfx906-gemini:2.5.0 \
+  -t qphu/strata-gfx906-gemini:2.5.1 \
   -t qphu/strata-gfx906-gemini:latest \
   .
 ```
@@ -158,7 +158,7 @@ DOCKER_BUILDKIT=1 docker build \
 DOCKER_BUILDKIT=1 docker build \
   -f tools/docker/gfx906/Dockerfile \
   --build-arg STRATA_COMMIT="$(git rev-parse HEAD)" \
-  --build-arg STRATA_VERSION="v2.5.0-native" \
+  --build-arg STRATA_VERSION="v2.5.1-native" \
   --build-arg STRATA_PORTABLE=OFF \
   -t strata-gfx906-gemini:native \
   .
@@ -170,9 +170,9 @@ DOCKER_BUILDKIT=1 docker build \
   -f tools/docker/gfx906/Dockerfile \
   --build-arg ROCM_IMAGE="docker.io/mixa3607/rocm-gfx906:7.14-complete" \
   --build-arg STRATA_COMMIT="$(git rev-parse HEAD)" \
-  --build-arg STRATA_VERSION="v2.5.0" \
+  --build-arg STRATA_VERSION="v2.5.1" \
   --build-arg STRATA_PORTABLE=ON \
-  -t qphu/strata-gfx906-gemini:2.5.0 \
+  -t qphu/strata-gfx906-gemini:2.5.1 \
   .
 ```
 *(When changing `ROCM_IMAGE` to a different `rocBLAS` version, start with `-e STRATA_AUTO_TUNE_ROCBLAS=1` so `tune_rocblas` calibrates for the new library.)*
@@ -185,7 +185,7 @@ DOCKER_BUILDKIT=1 docker build \
 | `STRATA_PORTABLE` | `ON` | `ON`: portable AVX2+FMA+F16C (`GGML_NATIVE=OFF`) for Docker Hub; `OFF`: `-march=native` |
 | `CMAKE_HIP_FLAGS` | *(empty)* | Extra compiler flags passed to HIP compilation |
 | `STRATA_COMMIT` | *(empty)* | Git revision stamped into OCI image labels |
-| `STRATA_VERSION` | `v2.5.0` | Version tag stamped into OCI image labels |
+| `STRATA_VERSION` | `v2.5.1` | Version tag stamped into OCI image labels |
 
 ---
 
@@ -195,9 +195,9 @@ DOCKER_BUILDKIT=1 docker build \
 
 All tags for a release point to the same OCI digest (`~2.39 GB` unpacked / `~481 MB` compressed on Docker Hub):
 
-| Tag Pattern | Type | Policy & When to Bump | Example (`v2.5.0` / `v0.2.36.1`) |
+| Tag Pattern | Type | Policy & When to Bump | Example (`v2.5.1` / `v0.2.36.1`) |
 | --- | --- | --- | --- |
-| `MAJOR.MINOR.PATCH` | Immutable | Pin for reproducible deployments. Bump `PATCH` for Docker/packaging or kernel fixes on the same upstream Strata version. | `2.5.0` |
+| `MAJOR.MINOR.PATCH` | Immutable | Pin for reproducible deployments. Bump `PATCH` for Docker/packaging or kernel fixes on the same upstream Strata version. | `2.5.1` |
 | `MAJOR.MINOR` | Floating | Tracks the latest `PATCH` fix in the same minor series. Bump `MINOR` when rebasing to a newer upstream Strata release or adding major optimizations/engines. | `2.5` |
 | `MAJOR` | Floating | Tracks the latest compatible `2.x.x` release. Bump `MAJOR` for breaking changes (e.g., ROCm major upgrade or volume/entrypoint changes). | `2` |
 | `latest` | Floating | Always points to the newest verified stable release. | `latest` |
@@ -207,22 +207,22 @@ All tags for a release point to the same OCI digest (`~2.39 GB` unpacked / `~481
 Build, run all 6 MI50 GPU smoke tests (`strata-device`, `strata`, `tune_rocblas`, `strata-inkling --selfcheck`, `strata-q4` One-Engine / `strata-vision` / `strata-topo`, and `strata-nemochonk 0.1.88`), tag all 4 SemVer aliases, and push to Docker Hub:
 ```bash
 # Dry-run locally (build + 6 GPU smoke-tests + local tags, no push):
-tools/docker/gfx906/release.sh 2.5.0 --no-push
+tools/docker/gfx906/release.sh 2.5.1 --no-push
 
-# Official release to Docker Hub (2.5.0, 2.5, 2, latest):
-tools/docker/gfx906/release.sh 2.5.0
+# Official release to Docker Hub (2.5.1, 2.5, 2, latest):
+tools/docker/gfx906/release.sh 2.5.1
 ```
 
 ### 3.3 Manual Tag & Push to Docker Hub
 
 ```bash
 IMG="qphu/strata-gfx906-gemini"
-docker tag "${IMG}:latest" "${IMG}:2.5.0"
+docker tag "${IMG}:latest" "${IMG}:2.5.1"
 docker tag "${IMG}:latest" "${IMG}:2.5"
 docker tag "${IMG}:latest" "${IMG}:2"
 
 docker login
-for tag in 2.5.0 2.5 2 latest; do
+for tag in 2.5.1 2.5 2 latest; do
   docker push "${IMG}:${tag}"
 done
 ```

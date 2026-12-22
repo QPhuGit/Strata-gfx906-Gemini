@@ -709,6 +709,183 @@ __global__ void __launch_bounds__(256, 2) k_gemm_fdot2_64_r2(
 #endif
 }
 
+// ------------------------------------------------------------------------------------------------
+// 5. Vega 20 (gfx906) Zero-Bank-Conflict Double-Buffered 64x64x64 sdot4 (v_dot4_i32_i8, 53 TOPS) GEMM
+//    Handles both S8_K (direct 16B int8 load, zero FP16 conversion) and S4_K (direct int8 nibble unpack).
+//    Layout: STRIDE=66 (8B-aligned), 2x ds_read_b64 (int2) -> 0 bank conflicts on store & A/B loads,
+//    17.5 KiB LDS, L2 CTA swizzle (GRP=8), 256 threads/block (4 full Wave64s).
+// ------------------------------------------------------------------------------------------------
+template <bool ACT>
+__global__ void __launch_bounds__(256) k_hip_xq_i8_w64(
+    const __nv_bfloat16* __restrict__ x, int M, int K, int fwht, float clamp_scale,
+    int8_t* __restrict__ ah, float* __restrict__ asc) {
+    const int lane = (int)threadIdx.x & 31;
+    const long long nch = K >> 7;
+    const long long total = (long long)M * nch;
+    for (long long it = (long long)blockIdx.x * 8 + ((int)threadIdx.x >> 5); it < total; it += (long long)gridDim.x * 8) {
+        const long long m = it / nch;
+        const long long ch = it - m * nch;
+        const size_t off = (size_t)m * K + (size_t)ch * 128 + lane * 4;
+        const uint2 raw = *reinterpret_cast<const uint2*>(x + off);
+        float v[4];
+        v[0] = __uint_as_float(raw.x << 16);
+        v[1] = __uint_as_float(raw.x & 0xffff0000u);
+        v[2] = __uint_as_float(raw.y << 16);
+        v[3] = __uint_as_float(raw.y & 0xffff0000u);
+        if constexpr (ACT) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = act_relu2(v[i], clamp_scale);
+        }
+        if (fwht) warp_fwht128(v, lane);
+        float sc;
+        uint32_t wh, wl;
+        sm86q::quant128<false>(v, sc, wh, wl);
+        *reinterpret_cast<uint32_t*>(ah + off) = wh;
+        if (lane == 0) asc[it] = sc;
+    }
+}
+
+template <int CODE, typename OutT>
+__global__ void __launch_bounds__(256) k_gemm_sdot4_64_g906(
+    const void* __restrict__ w_raw, const float* __restrict__ w_sc,
+    const uint16_t* __restrict__ w_sd, const uint32_t* __restrict__ w_su,
+    const int8_t* __restrict__ ah, const float* __restrict__ asc,
+    int M, int N, int K, OutT* __restrict__ y) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+    constexpr int STRIDE = 66;
+    const int gx = (int)gridDim.x, gy = (int)gridDim.y;
+    const int bid = (int)blockIdx.y * gx + (int)blockIdx.x;
+    constexpr int GRP = 8;
+    const int grp = bid / (GRP * gx);
+    const int first_m = grp * GRP;
+    const int gm = min(GRP, gy - first_m);
+    const int in_grp = bid - grp * (GRP * gx);
+    const int by = first_m + (in_grp % gm);
+    const int bx = in_grp / gm;
+
+    const int m0 = by * 64, n0 = bx * 64;
+    const int tid = (int)threadIdx.x;
+    const int ty = tid >> 4;        // 0..15 (constant across each 16-lane quarter-wave)
+    const int tx = tid & 15;        // 0..15
+    const int lr = tid >> 2;        // 0..63
+    const int lc = (tid & 3) * 16;  // 0, 16, 32, 48 bytes (16 int8 weights)
+    const int kp0 = (tid & 3) * 4;  // 0, 4, 8, 12
+
+    alignas(16) __shared__ int32_t sa[2][16][STRIDE];
+    alignas(16) __shared__ int32_t sw[2][16][STRIDE];
+    __shared__ float sxa[2][64];
+    __shared__ float sxw[2][64];
+
+    auto load_a = [&](int k0) -> uint4 {
+        const int r = m0 + lr;
+        return (r < M) ? *reinterpret_cast<const uint4*>(ah + (size_t)r * K + k0 + lc) : make_uint4(0u, 0u, 0u, 0u);
+    };
+    auto load_w = [&](int k0) -> uint4 {
+        const int r = n0 + lr;
+        if (r >= N) return make_uint4(0u, 0u, 0u, 0u);
+        if constexpr (CODE == DC_S8) {
+            return ncx_ldcs_u4(reinterpret_cast<const uint4*>(static_cast<const int8_t*>(w_raw) + (size_t)r * K + k0 + lc));
+        } else {
+            const uint2 p2 = *reinterpret_cast<const uint2*>(static_cast<const uint8_t*>(w_raw) + (size_t)r * (K >> 1) + ((k0 + lc) >> 1));
+            return make_uint4(static_cast<uint32_t>(qsub::s4_unpack4_lo(p2.x)),
+                              static_cast<uint32_t>(qsub::s4_unpack4_hi(p2.x)),
+                              static_cast<uint32_t>(qsub::s4_unpack4_lo(p2.y)),
+                              static_cast<uint32_t>(qsub::s4_unpack4_hi(p2.y)));
+        }
+    };
+    auto store_tile = [&](uint4 v, int32_t (&dst)[16][STRIDE]) {
+        dst[kp0 + 0][lr] = static_cast<int32_t>(v.x);
+        dst[kp0 + 1][lr] = static_cast<int32_t>(v.y);
+        dst[kp0 + 2][lr] = static_cast<int32_t>(v.z);
+        dst[kp0 + 3][lr] = static_cast<int32_t>(v.w);
+    };
+
+    float acc[4][4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.f;
+
+    if (K > 0) {
+        uint4 va_nxt = load_a(0);
+        uint4 vw_nxt = load_w(0);
+        float xa_nxt = 0.f, xw_nxt = 0.f;
+        if (tid < 64) {
+            xa_nxt = (m0 + tid < M) ? asc[(size_t)(m0 + tid) * (K >> 7)] : 0.f;
+            xw_nxt = (n0 + tid < N) ? load_w_scale<CODE>(w_sc, w_sd, w_su, n0 + tid, N, 0, K) : 0.f;
+        }
+        store_tile(va_nxt, sa[0]);
+        store_tile(vw_nxt, sw[0]);
+        if (tid < 64) { sxa[0][tid] = xa_nxt; sxw[0][tid] = xw_nxt; }
+        __syncthreads();
+
+        int buf = 0;
+        #pragma unroll 1
+        for (int k0 = 0; k0 < K; k0 += 64, buf ^= 1) {
+            const bool has_nxt = (k0 + 64 < K);
+            if (has_nxt) {
+                va_nxt = load_a(k0 + 64);
+                vw_nxt = load_w(k0 + 64);
+                if (tid < 64) {
+                    xa_nxt = (m0 + tid < M) ? asc[(size_t)(m0 + tid) * (K >> 7) + ((k0 + 64) >> 7)] : 0.f;
+                    xw_nxt = (n0 + tid < N) ? load_w_scale<CODE>(w_sc, w_sd, w_su, n0 + tid, N, (k0 + 64) >> 6, K) : 0.f;
+                }
+            }
+            int dot[4][4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) dot[i][j] = 0;
+
+            #pragma unroll 2
+            for (int kp = 0; kp < 16; ++kp) {
+                const int2 a0 = *reinterpret_cast<const int2*>(&sa[buf][kp][ty * 2]);
+                const int2 a1 = *reinterpret_cast<const int2*>(&sa[buf][kp][ty * 2 + 32]);
+                const int2 b0 = *reinterpret_cast<const int2*>(&sw[buf][kp][tx * 2]);
+                const int2 b1 = *reinterpret_cast<const int2*>(&sw[buf][kp][tx * 2 + 32]);
+                const int av[4] = {a0.x, a0.y, a1.x, a1.y};
+                const int bv[4] = {b0.x, b0.y, b1.x, b1.y};
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        dot[i][j] = __dp4a(av[i], bv[j], dot[i][j]);
+            }
+
+            const float sa4[4] = {sxa[buf][ty * 2], sxa[buf][ty * 2 + 1], sxa[buf][ty * 2 + 32], sxa[buf][ty * 2 + 33]};
+            const float sw4[4] = {sxw[buf][tx * 2], sxw[buf][tx * 2 + 1], sxw[buf][tx * 2 + 32], sxw[buf][tx * 2 + 33]};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                #pragma unroll
+                for (int j = 0; j < 4; ++j)
+                    acc[i][j] = fmaf(static_cast<float>(dot[i][j]), sa4[i] * sw4[j], acc[i][j]);
+
+            if (has_nxt) {
+                store_tile(va_nxt, sa[buf ^ 1]);
+                store_tile(vw_nxt, sw[buf ^ 1]);
+                if (tid < 64) { sxa[buf ^ 1][tid] = xa_nxt; sxw[buf ^ 1][tid] = xw_nxt; }
+                __syncthreads();
+            }
+        }
+    }
+
+    const int rm[4] = {m0 + ty * 2, m0 + ty * 2 + 1, m0 + ty * 2 + 32, m0 + ty * 2 + 33};
+    const int rn[4] = {n0 + tx * 2, n0 + tx * 2 + 1, n0 + tx * 2 + 32, n0 + tx * 2 + 33};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (rm[i] >= M) continue;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            if (rn[j] < N) y[(size_t)rm[i] * N + rn[j]] = cvt_out<OutT>(acc[i][j]);
+    }
+#endif
+}
+
+static bool g906_pp_sdot4_on() {
+    static const bool on = [] { const char* v = std::getenv("NCX_G906_PP_SDOT4"); return v == nullptr || v[0] == '\0' || v[0] != '0'; }();
+    return on;
+}
+
 // Persistent workspace for HIP trunk prefill GEMM
 static int8_t* g_ah = nullptr;
 static float* g_asc = nullptr;
@@ -726,7 +903,8 @@ static int hip_arch_gen() {
         const std::string g = p.gcnArchName;
         if (g.rfind("gfx120", 0) == 0) g_hip_arch_gen = 12;
         else if (g.rfind("gfx11", 0) == 0) g_hip_arch_gen = 11;
-        else if (g.rfind("gfx103", 0) == 0 || g.rfind("gfx906", 0) == 0) g_hip_arch_gen = 10;
+        else if (g.rfind("gfx103", 0) == 0) g_hip_arch_gen = 10;
+        else if (g.rfind("gfx906", 0) == 0) g_hip_arch_gen = 9;
         else g_hip_arch_gen = -1;
     } else {
         g_hip_arch_gen = -1;
@@ -770,7 +948,30 @@ static bool launch_hip_gemm_impl(
         }
         return true;
     }
-    if (gen == 10) {
+    if (gen == 9 && g906_pp_sdot4_on()) {
+        const size_t need_a = (size_t)M * K;
+        const size_t need_s = (size_t)M * (K >> 7) * sizeof(float);
+        if (need_a > g_ah_cap || need_s > g_asc_cap) {
+            if (g_ah) cudaFree(g_ah);
+            if (g_asc) cudaFree(g_asc);
+            g_ah = nullptr; g_asc = nullptr; g_ah_cap = g_asc_cap = 0;
+            if (cudaMalloc(&g_ah, need_a) != cudaSuccess || cudaMalloc(&g_asc, need_s) != cudaSuccess) {
+                (void)cudaGetLastError();
+                if (g_ah) { cudaFree(g_ah); g_ah = nullptr; }
+                if (g_asc) { cudaFree(g_asc); g_asc = nullptr; }
+                return false;
+            }
+            g_ah_cap = need_a; g_asc_cap = need_s;
+        }
+        const long long total_ch = (long long)M * (K >> 7);
+        const unsigned xq_blocks = (unsigned)std::min<long long>((total_ch + 7) / 8, 65535);
+        if (act) k_hip_xq_i8_w64<true><<<xq_blocks, 256, 0, st>>>(x, M, K, fwht ? 1 : 0, clamp_scale, g_ah, g_asc);
+        else k_hip_xq_i8_w64<false><<<xq_blocks, 256, 0, st>>>(x, M, K, fwht ? 1 : 0, clamp_scale, g_ah, g_asc);
+        dim3 grid((unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64));
+        k_gemm_sdot4_64_g906<CODE, OutT><<<grid, 256, 0, st>>>(w_raw, w_sc, w_sd, w_su, g_ah, g_asc, M, N, K, y);
+        return true;
+    }
+    if (gen == 10 || gen == 9) {
         const size_t need_h = (size_t)M * K * sizeof(_Float16);
         if (need_h > g_xh_cap) {
             if (g_xh) cudaFree(g_xh);

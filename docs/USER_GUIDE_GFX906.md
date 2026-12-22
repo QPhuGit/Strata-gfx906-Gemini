@@ -1,6 +1,6 @@
 # Strata-gfx906-Gemini — User Guide & Sample Configs (AMD MI50 / Vega 20 `gfx906`)
 
-Practical step-by-step guide covering model preparation, MTP/DMTP-5 drafter setup, and ready-to-use configurations (`active.json`, Docker, and CLI) for all **4 engines** (`strata-nemochonk 0.1.88`, `strata-q4 0.1.88` One-Engine, `strata 0.1.88`, `strata-inkling 0.1.83`) shipped in `qphu/strata-gfx906-gemini:2.5.0` (upstream **Strata `v0.2.36.1`**, slim ROCm 7.14 image).
+Practical step-by-step guide covering model preparation, MTP/DMTP-5 drafter setup, and ready-to-use configurations (`active.json`, Docker, and CLI) for all **4 engines** (`strata-nemochonk 0.1.88`, `strata-q4 0.1.88` One-Engine, `strata 0.1.88`, `strata-inkling 0.1.83`) shipped in `qphu/strata-gfx906-gemini:2.5.1` (upstream **Strata `v0.2.36.1`**, slim ROCm 7.14 image).
 
 ---
 
@@ -41,7 +41,7 @@ Practical step-by-step guide covering model preparation, MTP/DMTP-5 drafter setu
 *(If you downloaded Shard 1 before December 7, 2026, apply ISTA-DASLab's in-place `mtp-patch/patch_mtp.py` + `mtp-patch-20261207.bin` first so `blk.40` uses the updated Dec-7 MTP weights.)*
 
 ### 1.2. One-Time Model & MTP Preparation (`trunk40.gguf` + `pack/` + `mtp-rt/`)
-Run on the host (from the repo root) or inside `qphu/strata-gfx906-gemini:2.5.0` (which ships the patched `mtp_qwen4_rt.py` with native `Q4_K` expert pass-through and automatic non-`Q8_0` dense conversion):
+Run on the host (from the repo root) or inside `qphu/strata-gfx906-gemini:2.5.1` (which ships the patched `mtp_qwen4_rt.py` with native `Q4_K` expert pass-through and automatic non-`Q8_0` dense conversion):
 
 ```bash
 MODEL_DIR=/mnt/nvme/models/q4-35b
@@ -66,7 +66,7 @@ python3 terminal/tools/mtp_qwen4_rt.py \
   --strip-unused-embd
 ```
 
-### 1.3. Sample Config `q4_gsq_rco_active.json` (for Docker `qphu/strata-gfx906-gemini:2.5.0`)
+### 1.3. Sample Config `q4_gsq_rco_active.json` (for Docker `qphu/strata-gfx906-gemini:2.5.1`)
 ```json
 {
   "exe": "/usr/local/bin/strata-q4",
@@ -132,7 +132,7 @@ docker run --rm --device=/dev/kfd --device=/dev/dri \
   -e STRATA_HIP_VMM=0 \
   -e STRATA_ATTN_LANECELL=0 \
   --entrypoint /usr/local/bin/strata-q4 \
-  qphu/strata-gfx906-gemini:2.5.0 \
+  qphu/strata-gfx906-gemini:2.5.1 \
   --pack /models/main/balanced/pack \
   --native /models/main/balanced/Balanced.gguf \
   --native-dense-gguf /models/main/balanced/Balanced.gguf \
@@ -209,7 +209,7 @@ docker run --rm --device=/dev/kfd --device=/dev/dri \
   -e STRATA_HIP_VMM=0 \
   -e STRATA_ROCBLAS_TUNING=/opt/strata/tuning-defaults/gfx906-inkling-hss-5.5.0.txt \
   --entrypoint /usr/local/bin/strata-inkling \
-  qphu/strata-gfx906-gemini:2.5.0 \
+  qphu/strata-gfx906-gemini:2.5.1 \
   --bench --draft on --native /models/strata/Inkling-2-Mini-SQ-20.strata --prompt-len 4096 --gen 128
 ```
 
@@ -218,12 +218,12 @@ docker run --rm --device=/dev/kfd --device=/dev/dri \
 ## 4B. `NemoChonk-Nano-95B-A7B` (`strata-nemochonk 0.1.88`, MI50 32 GB + AVX2 RAM)
 
 - **Verified on AMD MI50 32 GB (`Ultra.strata` `47.22 GiB`, `58.7%` VRAM + `41.3%` pinned RAM, 20 AVX2 threads, `0` active VGPR spills):**
-  - **Decode:** **`53.9 tok/s`** plain -> **`77.4 tok/s`** with **`DMTP-5`** (**`×1.44`**, peak **`84.4 tok/s`**, `3/3` `100%` identical outputs, `NCX_HIP_LDS_TB=1` default on `gfx906`).
-  - **Prefill:** **`374.6 tok/s`** @ 4K (`sdot4` grouped prefill default on `gfx906`; further prefill optimization scheduled for `v2.5.1`).
-  - **Quality & Vision:** `ncx golden` (`2,126` positions): **`100.00%` bitwise repeatable** (`0` bit flips), **`99.67%` Top-1** / **`KL = 0.000417`** vs float reference; `NemoChonk-Nano-95B-A7B-Vision.strata` runs natively on MI50 GPU (`1.34 s` @ `224×224`, `1.72 GiB` VRAM).
+  - **Decode:** **`54.2 tok/s`** plain (`bench`) / **`78.5 tok/s`** with **`DMTP-5`** (**`×1.60`**, peak **`85.1 tok/s`** `ctx_2k`, `81.4 tok/s` `short_gcd`, **`3/3` `100%` identical**, Unified X8 + `k_dm_prep_i8_w64` + `LM Head RW=2` default on `gfx906`).
+  - **Prefill (`v2.5.1` Prefill Overdrive — `2.24x` vs `v2.5.0`):** **`823.8 tok/s`** @ 4K (`4.97 s` even with `NCX_PROF=1`, `--ctx 8192`) and **`928.3 tok/s`** @ 16K (`17.65 s`, `--ctx 20480` — 97.1% of RDNA4 R9700 without WMMA/MFMA), powered by 53 TOPS 2D-tiled `sdot4` Trunk & Bucketed MoE, full-Wave64 GDP scan, FP16 Tensile `bf16_linear`, and `fdot2` tile-max MQA.
+  - **Quality & Vision:** `ncx golden` (`2,126` positions): **`100.00%` bitwise repeatable** (`0` bit flips), **`99.72%` Top-1** / **`KL = 0.000434`** vs float reference; `NemoChonk-Nano-95B-A7B-Vision.strata` runs natively on MI50 GPU (`1.37 s` @ `224×224`, `1.72 GiB` VRAM).
 - **Required files:** `NemoChonk-Nano-95B-A7B-Ultra.strata` (`47.22 GiB`, or `Compact` `35.53 GiB`), optional `NemoChonk-Nano-95B-A7B-DMTP5.strata` (`1.00 GiB`), optional `NemoChonk-Nano-95B-A7B-Vision.strata` (`1.62 GiB`), and `tokenizer/` folder (`tekken.json` + `tokenizer.json` + `chat_template.jinja`).
 
-### Sample Config `nemochonk_ultra_active.json` (for Docker `qphu/strata-gfx906-gemini:2.5.0`)
+### Sample Config `nemochonk_ultra_active.json` (for Docker `qphu/strata-gfx906-gemini:2.5.1`)
 ```json
 {
   "arch": "nemochonk",
@@ -245,7 +245,7 @@ docker run --rm --device=/dev/kfd --device=/dev/dri \
   }
 }
 ```
-*(All winning `gfx906` flags — `ArchClass::GFX906`, `expert_i8=1`, `sdot4` grouped prefill, `hip q8h x8`, `hip_lds_tb=true`, `spec_mtp=true`, `spec_gate=0.0`, `W2_RW=1`, and Linux `MPOL_LOCAL` `#4867` — are enabled automatically out of the box.)*
+*(All winning `gfx906` `v2.5.1` flags — `ArchClass::GFX906`, 53 TOPS `sdot4` Trunk + double-buffered 2D-tiled MoE, full-Wave64 GDP scan, FP16 Tensile `bf16_linear`, `fdot2` tile-max MQA, `Unified X8` + `k_dm_prep_i8_w64` + `LM Head RW=2`, `spec_mtp=true`, `spec_gate=0.0`, `W2_RW=1`, and Linux `MPOL_LOCAL` `#4867` — are enabled automatically out of the box.)*
 
 ---
 
@@ -263,7 +263,7 @@ docker run -d --name strata-mi50 --restart unless-stopped \
   -e HSA_ENABLE_SDMA=0 \
   -e STRATA_CONFIG=/config/active.json \
   -v "$PWD/q4_gsq_rco_active.json:/config/active.json:ro" \
-  qphu/strata-gfx906-gemini:2.5.0
+  qphu/strata-gfx906-gemini:2.5.1
 ```
 
 ---

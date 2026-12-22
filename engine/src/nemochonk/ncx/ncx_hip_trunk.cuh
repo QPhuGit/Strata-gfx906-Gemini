@@ -265,18 +265,57 @@ __global__ void __launch_bounds__(32) k_dm_prep_i8(
     if (lane == 0) xsc[(size_t)m * (K >> 7) + ch] = s;
 }
 
+template <bool ACT>
+__global__ void __launch_bounds__(256) k_dm_prep_i8_w64(
+    const __nv_bfloat16* __restrict__ x, int M, int K, int fwht, float clamp_scale,
+    int8_t* __restrict__ xh, float* __restrict__ xsc) {
+    const int nch = K >> 7;
+    const int total = M * nch;
+    const int it = (int)blockIdx.x * 8 + ((int)threadIdx.x >> 5);
+    if (it >= total) return;
+    const int m = it / nch;
+    const int ch = it - m * nch;
+    const int lane = (int)threadIdx.x & 31;
+    float v[4];
+    const __nv_bfloat16* xr = x + (size_t)m * K + ch * 128 + lane * 4;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float f = __bfloat162float(xr[i]);
+        v[i] = ACT ? act_relu2(f, clamp_scale) : f;
+    }
+    if (fwht) warp_fwht128(v, lane);
+    float s;
+    uint32_t wh, wl;
+    sm86q::quant128<false>(v, s, wh, wl);
+    *reinterpret_cast<uint32_t*>(xh + (size_t)m * K + ch * 128 + lane * 4) = wh;
+    if (lane == 0) xsc[(size_t)m * nch + ch] = s;
+}
+
 template <int CODE, bool ACT, typename OutT>
 static bool try_launch_lds_tb(
     const void* w_raw, const float* w_sc, const uint16_t* w_sd, const uint32_t* w_su,
     const __nv_bfloat16* x, int M, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
     const int mode = lds_tb_mode();
     if (mode <= 0 || M < 1 || M > 8 || (K % 512) != 0) return false;
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+    // gfx906: default Unified X8 (1-plane INT8) for 100% lossless M=1 vs M=2..8 DMTP-5 parity & faster T3/T4 verify
+    static const int x16_env = std::getenv("NCX_HIP_LDS_X16") ? std::atoi(std::getenv("NCX_HIP_LDS_X16")) : 0;
+#else
     static const int x16_env = std::getenv("NCX_HIP_LDS_X16") ? std::atoi(std::getenv("NCX_HIP_LDS_X16")) : 1;
+#endif
     static const int rw_env = std::getenv("NCX_HIP_LDS_RW") ? std::atoi(std::getenv("NCX_HIP_LDS_RW")) : 1;
     const bool use_x16 = (x16_env != 0);
     // When X16=false (1-plane INT8), run for M >= 1 too so T=1 plain and T=2..8 verify stay 100% bit-identical!
     if (use_x16 && mode == 1 && M < 2) return false;
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+    // Keep M=1..8 on the exact same Unified X8 LDS_TB path for 100% lossless DMTP-5 parity (NCX_G906_LDS_M1=0 opts out).
+    static const bool lds_m1 = !std::getenv("NCX_G906_LDS_M1") || std::atoi(std::getenv("NCX_G906_LDS_M1")) != 0;
+    if (!use_x16 && !lds_m1 && mode == 1 && M < 2 && CODE == DC_S8 && K != 12288) return false;
+    static const bool rw_env_set = std::getenv("NCX_HIP_LDS_RW") != nullptr;
+    const bool use_rw2 = (rw_env >= 2 || (!rw_env_set && N >= 65536)) && (N >= 16);
+#else
     const bool use_rw2 = (rw_env >= 2) && (N >= 16);
+#endif
     if (!sm86q::dm_slots_ready()) dm_init_slots(nullptr);
     sm86q::DmSlot& s = sm86q::dm_slot_for(st);
     if (use_x16) {
@@ -285,8 +324,14 @@ static bool try_launch_lds_tb(
         if (use_rw2) dispatch_lds_tb<CODE, true, 2, OutT>(w_raw, w_sc, w_sd, w_su, s.xh, s.xl, s.xsc, M, N, K, y, st);
         else dispatch_lds_tb<CODE, true, 1, OutT>(w_raw, w_sc, w_sd, w_su, s.xh, s.xl, s.xsc, M, N, K, y, st);
     } else {
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+        const unsigned pblocks = (unsigned)((M * (K >> 7) + 7) / 8);
+        if (ACT) k_dm_prep_i8_w64<true><<<pblocks, 256, 0, st>>>(x, M, K, fwht ? 1 : 0, cs, s.xh, s.xsc);
+        else k_dm_prep_i8_w64<false><<<pblocks, 256, 0, st>>>(x, M, K, fwht ? 1 : 0, cs, s.xh, s.xsc);
+#else
         if (ACT) k_dm_prep_i8<true><<<dim3(K / 128, M), 32, 0, st>>>(x, K, fwht ? 1 : 0, cs, s.xh, s.xsc);
         else k_dm_prep_i8<false><<<dim3(K / 128, M), 32, 0, st>>>(x, K, fwht ? 1 : 0, cs, s.xh, s.xsc);
+#endif
         if (use_rw2) dispatch_lds_tb<CODE, false, 2, OutT>(w_raw, w_sc, w_sd, w_su, s.xh, s.xl, s.xsc, M, N, K, y, st);
         else dispatch_lds_tb<CODE, false, 1, OutT>(w_raw, w_sc, w_sd, w_su, s.xh, s.xl, s.xsc, M, N, K, y, st);
     }
