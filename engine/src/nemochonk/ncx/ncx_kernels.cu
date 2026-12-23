@@ -128,7 +128,11 @@ __global__ void k_latent_prep(const __nv_bfloat16* __restrict__ z, int L, float*
 
 // W1: h[p][r] = dot(row r of w1 (4096 x 768), x), one warp per row; grid (4096/8, P)
 template <int NCX_W1R>
-__global__ void k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
+__global__ void
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+__launch_bounds__(256)
+#endif
+k_expert_w1(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                             const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10,
                             float* __restrict__ h) {
     constexpr int ROWS = 4096, COLS = 768;
@@ -214,7 +218,11 @@ __global__ void k_expert_act(const ExpDesc* __restrict__ tab, const int* __restr
 
 // W2: y[p][r] = dot(row r of w2 (768 x 4096), a[p]); grid (768/8, P)
 template <int NCX_W2P>
-__global__ void k_expert_w2(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
+__global__ void
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+__launch_bounds__(256)
+#endif
+k_expert_w2(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                             const float* __restrict__ hbuf, float clamp_scale, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
     constexpr int ROWS = 768, COLS = 4096;
     extern __shared__ __align__(16) float xs[];  // 4096 floats
@@ -272,7 +280,11 @@ __global__ void k_expert_w2(const ExpDesc* __restrict__ tab, const int* __restri
 
 // ---- int8-activation variants (dp4a): the latent / the activation is quantised to int8 per 64-group in the prologue ----
 template <int W1R>
-__global__ void k_expert_w1q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
+__global__ void
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+__launch_bounds__(256)
+#endif
+k_expert_w1q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                              const __nv_bfloat16* __restrict__ zb, const uint8_t* __restrict__ e8p, int K10, float* __restrict__ h) {
     constexpr int ROWS = 4096, COLS = 768;
     __shared__ __align__(16) int xq[COLS / 4];
@@ -329,7 +341,11 @@ __global__ void k_expert_w1q(const ExpDesc* __restrict__ tab, const int* __restr
 }
 
 template <int W2P>
-__global__ void k_expert_w2q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
+__global__ void
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+__launch_bounds__(256)
+#endif
+k_expert_w2q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
                              const float* __restrict__ hbuf, float clamp_scale, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
     constexpr int ROWS = 768, COLS = 4096;
     __shared__ __align__(16) int xq[COLS / 4];
@@ -608,7 +624,11 @@ void launch_xprep_act(const __nv_bfloat16* x, int M, int K, bool fwht, float cs,
 // the activations (the cost of an extra window row: 64 B of x per row per 16 weights) drops RW times. Each (row, m) keeps the exact arithmetic of the
 // one-row kernel (same chunk order, same fmaf chain, same shuffle tree): the bits do not change.
 template <int MT, int KT, int RW, typename OutT>
-__global__ void k_gemv_q8(const int8_t* __restrict__ q, const float* __restrict__ sc, const float* __restrict__ xh, int M, int N,
+__global__ void
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+__launch_bounds__(256)
+#endif
+k_gemv_q8(const int8_t* __restrict__ q, const float* __restrict__ sc, const float* __restrict__ xh, int M, int N,
                           int K_unused, OutT* __restrict__ y) {
     constexpr int K = KT;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -709,7 +729,11 @@ void launch_gemv_q8_f32(const int8_t* q, const float* sc, const float* xh, int M
 // Fused single-token GEMV: the block first turns x (bf16) into float in smem - optionally through the clamped relu^2 and the
 // 128-point Hadamard transform - then every warp does its rows of the int8 matrix. Saves the xprep / relu^2 launches.
 template <int KT, bool ACT, typename OutT, bool WR = false>
-__global__ void k_gemv_q8f(const int8_t* __restrict__ q, const float* __restrict__ sc, const __nv_bfloat16* __restrict__ x, int N, int fwht,
+__global__ void
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+__launch_bounds__(256)
+#endif
+k_gemv_q8f(const int8_t* __restrict__ q, const float* __restrict__ sc, const __nv_bfloat16* __restrict__ x, int N, int fwht,
                            float clamp_scale, OutT* __restrict__ y, WrArgs wr) {
     constexpr int K = KT, NC = K / 512;
     __shared__ __align__(16) float xs[K];
@@ -849,10 +873,28 @@ void launch_gemv_qsub_f32(int code, const uint8_t* raw, const uint8_t* hi, const
     else if (code == DC_S3) qsub::launch_dg_code<DC_S3, float>(raw, hi, sd, su, x, M, N, K, fwht, false, 0.f, y, st);
     else if (code == DC_MX) qsub::launch_dg_code<DC_MX, float>(raw, hi, sd, su, x, M, N, K, fwht, false, 0.f, y, st);
 }
+#if defined(STRATA_USE_HIP) && (defined(STRATA_HIP_GFX906) || defined(__gfx906__))
+template <bool ACT, typename OutT>
+static bool try_launch_g906_trunk_h(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
+    if (M != 1 || (K != 1536 && K != 3072 && K != 4096 && K != 6144)) return false;
+    static const bool h_on = [] { const char* v = std::getenv("NCX_G906_TRUNK_H"); return v == nullptr || v[0] != '0'; }();
+    if (!h_on) return false;
+    static const bool use_x8 = [] { const char* v = std::getenv("NCX_G906_TRUNK_X8"); return v == nullptr || v[0] == '\0' || v[0] != '0'; }();
+    const int rw = (K == 1536 || N == 4096 || N >= 65536) ? 2 : 1;
+    hipq::launch_h<ACT, OutT>(rw, !use_x8, q, sc, x, N, K, fwht, cs, y, st);
+    return true;
+}
+#endif
 template <bool ACT, typename OutT>
 static void gemv_fused_dispatch(const int8_t* q, const float* sc, const __nv_bfloat16* x, int N, int K, bool fwht, float cs, OutT* y, cudaStream_t st) {
     const dim3 grid((N + 7) / 8);
-    if (g_trunk_dp) { sm86q::launch_dm<ACT, OutT>(q, sc, x, 1, N, K, fwht, cs, y, st); return; }
+    if (g_trunk_dp) {
+#if defined(STRATA_USE_HIP) && (defined(STRATA_HIP_GFX906) || defined(__gfx906__))
+        if (try_launch_g906_trunk_h<ACT, OutT>(q, sc, x, 1, N, K, fwht, cs, y, st)) return;
+#endif
+        sm86q::launch_dm<ACT, OutT>(q, sc, x, 1, N, K, fwht, cs, y, st);
+        return;
+    }
     switch (K) {
         case 1536: ncpdl::launch(k_gemv_q8f<1536, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y, WrArgs{}); break;
         case 3072: ncpdl::launch(k_gemv_q8f<3072, ACT, OutT>, grid, dim3(256), 0, st, q, sc, x, N, fwht ? 1 : 0, cs, y, WrArgs{}); break;
@@ -911,12 +953,20 @@ void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* 
             : hipq::try_launch_lds_tb<DC_S8, false, __nv_bfloat16>(q, sc, nullptr, nullptr, x, M, N, K, fwht, cs, y, st))
         return;
 #endif
+#if defined(STRATA_USE_HIP) && (defined(STRATA_HIP_GFX906) || defined(__gfx906__))
+    if (act ? try_launch_g906_trunk_h<true, __nv_bfloat16>(q, sc, x, M, N, K, fwht, cs, y, st)
+            : try_launch_g906_trunk_h<false, __nv_bfloat16>(q, sc, x, M, N, K, fwht, cs, y, st))
+        return;
+#endif
     if (act) sm86q::launch_dm<true, __nv_bfloat16>(q, sc, x, M, N, K, fwht, cs, y, st);
     else sm86q::launch_dm<false, __nv_bfloat16>(q, sc, x, M, N, K, fwht, cs, y, st);
 }
 void launch_gemv_dm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st) {
 #if defined(STRATA_USE_HIP)
     if (hipq::try_launch_lds_tb<DC_S8, false, float>(q, sc, nullptr, nullptr, x, M, N, K, fwht, 0.f, y, st)) return;
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+    if (try_launch_g906_trunk_h<false, float>(q, sc, x, M, N, K, fwht, 0.f, y, st)) return;
+#endif
 #endif
     sm86q::launch_dm<false, float>(q, sc, x, M, N, K, fwht, 0.f, y, st);
 }

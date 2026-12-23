@@ -519,7 +519,7 @@ bool Dflash2Drafter::make_streams(std::string& err) {
     // the draft round runs while the verifier's async commit still has work on the card: a high-priority stream keeps it from queueing behind that
     // (CUDA by default; on HIP only with STRATA_DF2_PRIO=1, where the engine's other streams keep the default priority)
     int prio_lo = 0, prio_hi = 0;
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     static const bool hi_prio = [] { const char* e = std::getenv("STRATA_DF2_PRIO"); return e && e[0] == '1'; }();
     if (hi_prio) hipDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
     if (hipStreamCreateWithPriority(&cs_, hipStreamNonBlocking, hi_prio ? prio_hi : 0) != cudaSuccess ||
@@ -927,7 +927,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     if (dhead_ != nullptr && !dhead_shared_ && head_type_ == 14 && kernels::native_q6_k_packed_enabled()) {
         kernels::native_q6_k_pack(dhead_, (int) N_, (int) n_dvocab_, "dflash2 draft head");
     }
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     // Dynamic Draft-Vocab Shortlist (base frequency vocab + 1,024 live prompt/output tokens) + fused INT8 MMA top-16 head.
     // Opt-in via STRATA_DF2_SHORTLIST=1 (default OFF on Blackwell where full draft_vocab.bin preserves peak acceptance).
     static const bool shortlist_on = [] {
@@ -1187,7 +1187,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         }
         if (!skip_part("head")) {
             bool fused_short_done = false;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
             if (short_i8_ != nullptr && short_scratch_ != nullptr && short_base_ > 0 && !tree_mode_) {
                 const int max_r = short_base_ + (short_live_on_ ? kShortlistLiveMax : 0);
                 fused_short_done = kernels::df2_head_i8_mma_topk(
@@ -1292,7 +1292,7 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
         kernels::df2_rope_table_inv(d_meta_, 16, rope_inv_, rt_ctx_, cs_);   // the context rows' and the block rows' tables in one launch, before the branches split
         // the context update (fc, the keys and values) and the block's front run side by side: they meet before each layer's attention
         // measured: -0.3 ms a round on an RTX 3060, +0.0..0.7 on a Strix Halo (gfx1151), so the HIP builds keep one stream (STRATA_DF2_FORK=1 / 0 overrides)
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
         static const bool fork_default = false;
 #else
         static const bool fork_default = true;
@@ -1862,7 +1862,7 @@ void Dflash2Drafter::shortlist_reset_live() {
 }
 
 void Dflash2Drafter::shortlist_observe_tokens(const int32_t* toks, int64_t n) {
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (!short_live_on_ || short_i8_ == nullptr || full_head_w_ == nullptr || toks == nullptr || n <= 0) return;
     if (short_live_ >= kShortlistLiveMax) return;
     std::vector<int32_t> add;

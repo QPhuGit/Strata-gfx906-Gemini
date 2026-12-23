@@ -902,24 +902,97 @@ bool pin_blobs_on() {
 // AND SDMA together (any one off avoids it; the barrier packet that never passes is a ROCm-side problem, #884).  This keeps
 // the swaps off SDMA without turning SDMA off for the prompt read (HSA_ENABLE_SDMA=0 costs 10-24% of it).  Needs the source to
 // be mapped, 16-byte aligned memory (the registered arena); anything else takes the normal cudaMemcpyAsync.
-cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_t st) {
-#if defined(STRATA_USE_HIP)
-    static const bool kernel = [] {
+bool adapt_kernel_copy_on() {
+    static const bool on = [] {
         const char* e = ::strata::program::RuntimeConfig::value("STRATA_HIP_ADAPT_KERNEL_COPY");
-        const bool on = e != nullptr && e[0] == '1';
-        if (on) std::fprintf(stderr, "strata: STRATA_HIP_ADAPT_KERNEL_COPY=1: adaptive swaps copy with a kernel, not SDMA (#884)\n");
-        return on;
+        const bool v = e != nullptr && e[0] == '1';
+        if (v) std::fprintf(stderr, "strata: STRATA_HIP_ADAPT_KERNEL_COPY=1: adaptive swaps copy with a kernel, not SDMA (#884)\n");
+        return v;
     }();
-    if (kernel && bytes % 16 == 0 && ((uintptr_t) src & 15) == 0 && ((uintptr_t) dst & 15) == 0) {
-        void* dsrc = nullptr;
-        if (cudaHostGetDevicePointer(&dsrc, const_cast<void*>(src), 0) == cudaSuccess && dsrc != nullptr) {
-            strata::kernels::copy_from_mapped((float*) dst, (const float*) dsrc, (int64_t) (bytes / 4), (void*) st);
-            return cudaGetLastError();
+    return on;
+}
+int adapt_copy_blocks() {
+    static const int blocks = [] {
+        const char* e = std::getenv("STRATA_ADAPT_COPY_BLOCKS");
+        const int v = e != nullptr ? std::atoi(e) : 0;
+        return v > 0 ? v : 64;
+    }();
+    return blocks;
+}
+bool adapt_copy_batch_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_ADAPT_COPY_BATCH");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on && adapt_kernel_copy_on();
+}
+cudaError_t adapt_copy_h2d(void* dst, const void* src, size_t bytes, cudaStream_t st) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    const bool kernel = adapt_kernel_copy_on();
+    const int copy_blocks = adapt_copy_blocks();
+    static std::atomic<int64_t> n_by[5];
+    auto tally = [&](int k) {
+        if (k > 0 && n_by[k].load(std::memory_order_relaxed) == 0)
+            std::fprintf(stderr, "strata: adaptive kernel copy: first fallback (%s): %zu bytes, src %p, dst %p\n",
+                         k == 1 ? "size not a multiple of 16" : k == 2 ? "src not 16-byte aligned"
+                         : k == 3 ? "dst not 16-byte aligned" : "src not mapped", bytes, src, dst);
+        const int64_t total = n_by[0].load() + n_by[1].load() + n_by[2].load() + n_by[3].load() + n_by[4].load() + 1;
+        n_by[k].fetch_add(1, std::memory_order_relaxed);
+        if (total % 100000 == 0)
+            std::fprintf(stderr, "strata: adaptive kernel copy: %lld copies, %lld kernel, fallbacks size %lld src %lld "
+                         "dst %lld unmapped %lld\n", (long long) total, (long long) n_by[0].load(), (long long) n_by[1].load(),
+                         (long long) n_by[2].load(), (long long) n_by[3].load(), (long long) n_by[4].load());
+    };
+    if (kernel) {
+        const int why = bytes % 16 != 0 ? 1 : ((uintptr_t) src & 15) != 0 ? 2 : ((uintptr_t) dst & 15) != 0 ? 3 : 0;
+        if (why == 0) {
+            void* dsrc = nullptr;
+            if (cudaHostGetDevicePointer(&dsrc, const_cast<void*>(src), 0) == cudaSuccess && dsrc != nullptr) {
+                tally(0);
+                strata::kernels::copy_from_mapped((float*) dst, (const float*) dsrc, (int64_t) (bytes / 4), (void*) st,
+                                                 copy_blocks);
+                return cudaGetLastError();
+            }
+            (void) cudaGetLastError();
+            tally(4);
+        } else {
+            tally(why);
         }
-        (void) cudaGetLastError();   // not registered / not mapped: the ordinary copy
     }
 #endif
     return cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st);
+}
+cudaError_t adapt_copy_h2d_batch(void* const* dst, const void* const* src, const size_t* bytes, size_t n, cudaStream_t st) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    std::vector<float*> kd;
+    std::vector<const float*> ks;
+    std::vector<int64_t> kn;
+    std::vector<size_t> rest;
+    for (size_t i = 0; i < n; ++i) {
+        void* dsrc = nullptr;
+        if (bytes[i] % 16 == 0 && ((uintptr_t) src[i] & 15) == 0 && ((uintptr_t) dst[i] & 15) == 0 &&
+            cudaHostGetDevicePointer(&dsrc, const_cast<void*>(src[i]), 0) == cudaSuccess && dsrc != nullptr) {
+            kd.push_back((float*) dst[i]);
+            ks.push_back((const float*) dsrc);
+            kn.push_back((int64_t) (bytes[i] / 4));
+        } else {
+            (void) cudaGetLastError();
+            rest.push_back(i);
+        }
+    }
+    if (!kd.empty()) {
+        strata::kernels::copy_from_mapped_batch(kd.data(), ks.data(), kn.data(), (int) kd.size(), (void*) st,
+                                                adapt_copy_blocks());
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return e;
+    }
+    for (const size_t i : rest)
+        if (const cudaError_t e = adapt_copy_h2d(dst[i], src[i], bytes[i], st); e != cudaSuccess) return e;
+    return cudaSuccess;
+#else
+    for (size_t i = 0; i < n; ++i)
+        if (const cudaError_t e = adapt_copy_h2d(dst[i], src[i], bytes[i], st); e != cudaSuccess) return e;
+    return cudaSuccess;
+#endif
 }
 int pin_blobs(std::vector<std::pair<uintptr_t, uintptr_t>> r, std::vector<void*>& live) {
     int failed = 0;   // ranges left pageable (a copy from them still works, through the driver's staging)
@@ -2357,7 +2430,7 @@ std::atomic<int64_t> g_cache_free_after_write_mib{-1}, g_cache_priced_bound_mib{
 /// -1 before the first request, when not available, and in every other build.  Read once per request, never per step.
 std::atomic<int64_t> g_req_gpu_pause_ms{-1};
 static int64_t gpu_pause_now() {
-#if defined(STRATA_USE_HIP) && defined(__linux__)
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && defined(__linux__)
     return strata::core::gpu_pause_ms_self();
 #else
     return -1;
@@ -4193,7 +4266,7 @@ int main(int argc, char** argv) {
         setenv("STRATA_BATCH_SELF_COMMIT", "0", 0);
 #endif
     }
-#if defined(STRATA_USE_HIP) && defined(__linux__)
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && defined(__linux__)
     // #4866 (PR #4867): keep the kernel's NUMA scanner off the memory the GPU reads, before any thread is made or anything allocated
     // (include/strata/platform/numa_balancing.hpp: it evicted the GPU queues for minutes per start on a two-socket host).  AMD only:
     // the userptr / SVM registration of hipHostRegister is what the scanner's invalidations evict the queues for.
@@ -5214,7 +5287,7 @@ int main(int argc, char** argv) {
                     strata::core::nv_default_env(m0, n0, strata::qwen_defaults_026(), main_vram, CUDART_VERSION, main_sm75_tc, main_sms));
 #endif
                 strata::core::apply_nv_defaults(m0, n0, main_vram, CUDART_VERSION, main_sm75_tc, main_sms);
-#else
+#elif !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
                 strata::core::apply_nv_defaults(m0, n0, main_vram, 0, main_sm75_tc, main_sms);
 #endif
                 if (!user_device_hits_env) {
@@ -18399,7 +18472,7 @@ int main(int argc, char** argv) {
             if (!config_fp) {
                 strata::core::SessionConfig c;
                 c.engine_version = STRATA_VERSION;
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
                 c.backend = "hip";
 #else
                 c.backend = "cuda";
@@ -19621,7 +19694,7 @@ int main(int argc, char** argv) {
         moe_in.auto_device_hits   = auto_device_hits_env;
         moe_in.pcie_frac_old      = pfd_old_serve;
         moe_in.k_rule_on          = k_rule_serve;
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
         moe_in.hip_build          = true;
 #endif
         moe_in.fallback_pcie_frac = o.pcie_frac;
@@ -20496,6 +20569,7 @@ int main(int argc, char** argv) {
 #else
             const int dma_mode = multi_gpu ? 0 : strata::core::dma_batch_mode();
 #endif
+            const bool kbatch = !multi_gpu && !aov && adapt_copy_batch_on();
             std::vector<void*> cp_dst;
             std::vector<const void*> cp_src;
             std::vector<size_t> cp_bytes;
@@ -20556,7 +20630,7 @@ int main(int argc, char** argv) {
                 const int stn = multi_gpu ? stage_of(s.layer) : 0;   // the swap stays in the layer's own cache
                 GpuStage* gs = stn > 0 ? stages[(size_t) stn - 1].get() : nullptr;
                 const strata::core::OnDevice on(gs ? gs->dev : -1);
-                if (dma_mode != 0 && slot >= 0 && b != nullptr) {
+                if ((dma_mode != 0 || kbatch) && slot >= 0 && b != nullptr) {
                     cp_dst.push_back(xcache.device_slot(slot));
                     cp_src.push_back(b);
                     cp_bytes.push_back((size_t) strata::kernels::cpu::expert_layout().blob_bytes(s.layer));
@@ -20607,8 +20681,10 @@ int main(int argc, char** argv) {
 #endif
                 drive.d.res_dirty = true;
             }
-            if (!cp_dst.empty() && strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
-                                                            adapt_stream, dma_mode) != cudaSuccess) {
+            if (!cp_dst.empty() &&
+                (kbatch ? adapt_copy_h2d_batch(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(), adapt_stream)
+                        : strata::core::copy_blobs(cp_dst.data(), cp_src.data(), cp_bytes.data(), cp_dst.size(),
+                                                   adapt_stream, dma_mode)) != cudaSuccess) {
                 std::fprintf(stderr, "strata serve: adaptive swap copy failed (batched): %s\n",
                              cudaGetErrorString(cudaGetLastError()));
                 return false;

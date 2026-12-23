@@ -1,0 +1,22 @@
+STRATA_ROCBLAS_TUNING_V1 gfx906 4.1.2.84435396-dirty
+# target_id=gfx906:sramecc+:xnack- cu=60 min_gain=1.05
+T N 2304 8 1152 0 default # gain=1.026x
+T N 2304 16 1152 0 default # gain=1.035x
+T N 2304 24 1152 0 default # gain=1.021x
+T N 2304 32 1152 0 default # gain=1.021x
+T N 2304 48 1152 0 default # gain=1.023x
+T N 2304 64 1152 0 default # gain=1.019x
+T N 2304 96 1152 0 default # gain=1.113x
+T N 2304 128 1152 0 default # gain=1.035x
+T N 2304 256 1152 0 default # gain=1.113x
+T N 2304 512 1152 0 default # gain=0.985x
+T N 2304 8 2304 0 default # gain=1.079x
+T N 2304 16 2304 0 605559916 # gain=1.073x max_abs=0.00e+00 rel_l2=0.00e+00
+T N 2304 24 2304 0 default # gain=1.064x
+T N 2304 32 2304 0 default # gain=1.055x
+T N 2304 48 2304 0 605559916 # gain=1.109x max_abs=1.91e-05 rel_l2=9.67e-07
+T N 2304 64 2304 0 538 # gain=1.096x max_abs=1.62e-05 rel_l2=9.42e-07
+T N 2304 96 2304 0 605559917 # gain=1.179x max_abs=2.05e-05 rel_l2=9.85e-07
+T N 2304 128 2304 0 605559950 # gain=1.338x max_abs=1.24e-05 rel_l2=9.11e-07
+T N 2304 256 2304 0 default # gain=1.078x
+T N 2304 512 2304 0 default # gain=0.882x

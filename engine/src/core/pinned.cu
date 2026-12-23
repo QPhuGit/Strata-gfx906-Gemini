@@ -1187,7 +1187,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds,
             cap = (uint64_t) env_gib << 30;
             cap_why = "by STRATA_ARENA_PIN_GIB";
         }
-#if defined(__linux__) && defined(STRATA_USE_HIP)
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
         // Linux AMDGPU/TTM limits total pinned GTT pages via /sys/module/ttm/parameters/pages_limit (4 KiB pages).
         // Cap auto pinned RAM to 85% of that limit so hipHostRegister never stalls (overflow stays safely in pageable RAM).
         if (env_gib != 0) {
@@ -1321,7 +1321,7 @@ PinnedArena::PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uin
     const ByNeedCapDecision cap_decision = resolve_by_need_cap(
         kWinHost, none, env_gib, max_pinned_bytes, auto_lim_ok, auto_lim_bytes, auto_lim_why);
     uint64_t cap = cap_decision.cap_bytes;
-#if defined(__linux__) && defined(STRATA_USE_HIP)
+#if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
     if (!none && env_gib != 0) {
         if (std::FILE* tf = std::fopen("/sys/module/ttm/parameters/pages_limit", "r")) {
             unsigned long long pages = 0;

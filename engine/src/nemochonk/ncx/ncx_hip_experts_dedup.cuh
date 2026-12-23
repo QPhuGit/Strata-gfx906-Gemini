@@ -72,9 +72,9 @@ __global__ void __launch_bounds__(32) k_group_verify_hip(
     const int* __restrict__ ids, const int* __restrict__ pl, int np,
     int* __restrict__ it_exp, int* __restrict__ it_cnt, int* __restrict__ it_p, int* __restrict__ n_it) {
     if (threadIdx.x != 0) return;
-    int exp_l[MAX_VP];
-    int cnt_l[MAX_VP];
-    int p_l[MAX_VP][4];
+    __shared__ int exp_l[MAX_VP];
+    __shared__ int cnt_l[MAX_VP];
+    __shared__ int p_l[MAX_VP][4];
     int n = 0;
     for (int i = 0; i < np; ++i) {
         const int p = pl ? pl[i] : i;

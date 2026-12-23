@@ -98,6 +98,8 @@ public:
     /// Contract: X_fp8 must be allocated and zero-padded to ((T + 15) & ~15) * K bytes; X_sf to ((T + 127) & ~127) * (((K/32)+3)&~3) bytes.
     bool bf16_mxfp8_prequant(const uint8_t* X_fp8, const uint8_t* X_sf, const uint16_t* W, float* Y,
                              int64_t T, int64_t N, int64_t K, int64_t ldy = 0, float beta = 0.0f);
+    void set_f16_no_widen(bool on) { f16_no_widen_ = on; if (on) f16_no_widen_hit_ = false; }
+    bool f16_no_widen_hit() const { return f16_no_widen_hit_; }
 
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
@@ -150,7 +152,7 @@ private:
     std::vector<W16Entry> w16_;
     struct WCatEntry { const void *p1, *p2; int t1, t2; int64_t n1, n2, k; uint16_t* d; const void *p3 = nullptr; const void *p4 = nullptr; int64_t n3 = 0, n4 = 0; };
     std::vector<WCatEntry> wcat_;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     // Persistent row-scaled W8A8 weight cache (STRATA_PF_GEMM_W8A8=1): caches (int8_t* wi8, float* wsc) once per
     // dense weight matrix while keeping safe VRAM headroom, plus shared X_i8 activation reuse within each HC step.
     struct W8A8Entry { const void* p; int type; int64_t n, k; int8_t* wi8; float* wsc; size_t bytes; };
@@ -194,6 +196,8 @@ private:
 #endif  // STRATA_RTX30_CUDA
     size_t ws_bytes_ = 0;
     bool f16_io_ = false;
+    bool f16_no_widen_ = false;
+    bool f16_no_widen_hit_ = false;
     /// cuBLAS 12 answers the default FP16 algorithm of a few (N, K) shapes with CUBLAS_STATUS_INTERNAL_ERROR once
     /// another CUDA device in the process has initialized its context (issue #1650, Turing + Pascal).  A fixed
     /// algorithm (ALGO2) survives that state, but is markedly slower for the wide shapes, so only the shapes that

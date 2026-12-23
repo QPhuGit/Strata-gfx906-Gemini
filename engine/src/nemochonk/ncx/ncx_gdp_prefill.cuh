@@ -985,6 +985,69 @@ __global__ void __launch_bounds__(32, 16) k_gdp_scan_strided(
     head_state4[(size_t)(dv0 + 1) * 32 + lane] = s1;
 }
 
+// Vega 20 (gfx906) full-Wave64 strided GDP scan: grid(H, 16) = 384 blocks x 64 threads
+// (1 full Wave64 = 2 logical 32-lane warps = 4 dv rows/block, 0 SMEM, 0 __syncthreads()).
+// Eliminates 50% wasted Wave64 lanes & halves Q/K/decay/beta loads vs k_gdp_scan_strided; 100% bit-exact.
+__global__ void __launch_bounds__(64, 4) k_gdp_scan_strided_w64(
+    const __nv_bfloat16* __restrict__ fused,
+    const float* __restrict__ A_log, const float* __restrict__ dt_bias,
+    float* __restrict__ ssm_state, __nv_bfloat16* __restrict__ out,
+    int T, int H, float decay_lower_bound) {
+    const int h = blockIdx.x;
+    const int wid = threadIdx.x >> 5;   // 0 or 1
+    const int lane = threadIdx.x & 31;  // 0..31
+    const int dv0 = blockIdx.y * 4 + wid * 2;
+
+    float4* head_state4 = reinterpret_cast<float4*>(ssm_state + (size_t)h * 64 * 128);
+    float4 s0 = head_state4[(size_t)dv0 * 32 + lane];
+    float4 s1 = head_state4[(size_t)(dv0 + 1) * 32 + lane];
+
+    const float neg_exp_a = -expf(A_log[h]);
+    const float bias_h = dt_bias[h];
+    const float q_scale = rsqrtf(128.0f);
+
+    for (int t = 0; t < T; ++t) {
+        const __nv_bfloat16* row = fused + (size_t)t * FUSED_STRIDE;
+        const float d_in = bf2f_u(row[D_OFF + h]) + bias_h;
+        const float decay_f = expf(fmaxf(neg_exp_a * softplus_f(d_in), decay_lower_bound));
+        s0.x *= decay_f; s0.y *= decay_f; s0.z *= decay_f; s0.w *= decay_f;
+        s1.x *= decay_f; s1.y *= decay_f; s1.z *= decay_f; s1.w *= decay_f;
+
+        #pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            const float4 kv = ld_bf16x4(row + K_OFF + (h * 3 + u) * 128 + lane * 4);
+            const float kinv = rsqrtf(wsum32(kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w) + 1e-6f);
+            const float kx = kv.x * kinv, ky = kv.y * kinv, kz = kv.z * kinv, kw = kv.w * kinv;
+
+            const float kv0 = wsum32(s0.x * kx + s0.y * ky + s0.z * kz + s0.w * kw);
+            const float kv1 = wsum32(s1.x * kx + s1.y * ky + s1.z * kz + s1.w * kw);
+            const float beta_f = sigmoid_f(bf2f_u(row[B_OFF + h * 3 + u]));
+            const float v0 = bf2f_u(row[V_OFF + (h * 3 + u) * 64 + dv0]);
+            const float v1 = bf2f_u(row[V_OFF + (h * 3 + u) * 64 + dv0 + 1]);
+            const float d0 = (v0 - kv0) * beta_f;
+            const float d1 = (v1 - kv1) * beta_f;
+
+            s0.x = fmaf(d0, kx, s0.x); s0.y = fmaf(d0, ky, s0.y); s0.z = fmaf(d0, kz, s0.z); s0.w = fmaf(d0, kw, s0.w);
+            s1.x = fmaf(d1, kx, s1.x); s1.y = fmaf(d1, ky, s1.y); s1.z = fmaf(d1, kz, s1.z); s1.w = fmaf(d1, kw, s1.w);
+        }
+
+        const float4 qv = ld_bf16x4(row + Q_OFF + h * 128 + lane * 4);
+        const float qinv = rsqrtf(wsum32(qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w) + 1e-6f) * q_scale;
+        const float qx = qv.x * qinv, qy = qv.y * qinv, qz = qv.z * qinv, qw = qv.w * qinv;
+
+        const float o0 = wsum32(s0.x * qx + s0.y * qy + s0.z * qz + s0.w * qw);
+        const float o1 = wsum32(s1.x * qx + s1.y * qy + s1.z * qz + s1.w * qw);
+        if (lane == 0) {
+            __nv_bfloat16* op = out + ((size_t)t * H + h) * 64 + dv0;
+            op[0] = f2bf_u(o0);
+            op[1] = f2bf_u(o1);
+        }
+    }
+
+    head_state4[(size_t)dv0 * 32 + lane] = s0;
+    head_state4[(size_t)(dv0 + 1) * 32 + lane] = s1;
+}
+
 // Zero-barrier, zero-SMEM 4-warp/block gated RMSNorm reading gate directly from d_gdp_fused[t, G_OFF + h*64 + d].
 // Matches nc_gdp_o_norm_gated bit-for-bit: g = x * silu(gate), out = g * rsqrt(mean(g^2) + eps) * w.
 __global__ void __launch_bounds__(128) k_gdp_onorm_gated_strided(
@@ -1061,11 +1124,21 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
 #else
     (void)wy_ws; (void)wy_ws_bytes;
 #endif
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+    if (scan_mode == 0) {
+        k_gdp_scan_strided_w64<<<dim3(H, 16), 64, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+    } else if (scan_mode == 1) {
+        k_gdp_scan_strided<<<dim3(H, 32), 32, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+    } else {
+        k_gdp_scan_prompt<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
+    }
+#else
     if (scan_mode == 1) {
         k_gdp_scan_strided<<<dim3(H, 32), 32, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
     } else {
         k_gdp_scan_prompt<<<dim3(H, 8), 128, 0, st>>>(d_fused, A_log, dt_bias, ssm, d_o, T, H, decay_lower_bound);
     }
+#endif
     const int total_heads = T * H;
     k_gdp_onorm_gated_strided<<<(total_heads + 3) / 4, 128, 0, st>>>(d_o, d_fused, o_norm_w, d_onorm, total_heads, H, eps);
 }
@@ -1100,7 +1173,13 @@ __device__ __forceinline__ float fm_softplus(float x) { return (x <= 20.0f) ? lo
 
 // ---- Milestone 4: Zero-history speculative verify (read-only) + single-launch multi-layer commit ----
 // Saves ~208 MiB VRAM by eliminating ssm_hist and q/k/v_hist snapshots; bit-identical to sequential T=1 decode.
-__global__ void __launch_bounds__(128, 4) k_gdp_verify_ro(
+__global__ void
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+__launch_bounds__(128, 2)
+#else
+__launch_bounds__(128, 4)
+#endif
+k_gdp_verify_ro(
     ncx::GdpCommitDesc desc, __nv_bfloat16* __restrict__ out,
     int T, int H, float decay_lower_bound) {
     const int h = blockIdx.x;
@@ -1216,7 +1295,13 @@ __global__ void __launch_bounds__(128, 4) k_gdp_verify_ro(
 
 // Single-launch race-free multi-layer commit: 1 CTA (256 threads = 8 warps) owns 1 entire (layer, head).
 // Each warp owns 8 dv rows (64 rows total), and the same CTA updates q/k/v_conv in-place with zero cross-CTA races.
-__global__ void __launch_bounds__(256, 2) k_gdp_commit(
+__global__ void
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+__launch_bounds__(256, 1)
+#else
+__launch_bounds__(256, 2)
+#endif
+k_gdp_commit(
     const ncx::GdpCommitDesc* __restrict__ descs, int n_commit, int H, float decay_lower_bound) {
     const int li = blockIdx.x / H;
     const int h = blockIdx.x - li * H;

@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <type_traits>
 
 namespace strata::kernels {
 namespace {
@@ -58,11 +59,40 @@ constexpr int kMaxDevices = 64;
 // Low-level device arithmetic helpers (scalar registers only, zero local arrays)
 // -----------------------------------------------------------------------------
 
+#ifndef STRATA_GFX906_Q4S_GLOBAL
+#define STRATA_GFX906_Q4S_GLOBAL 1
+#endif
+__device__ __forceinline__ const uint8_t* q4s_exp_blob(unsigned long long p) {
+#if defined(__HIPCC__) && (defined(STRATA_HIP_GFX906) || defined(__gfx906__)) && STRATA_GFX906_Q4S_GLOBAL
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(p & 0xffffffffull)));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(p >> 32)));
+    const uint64_t su = (static_cast<uint64_t>(hi) << 32) | lo;
+    return (const uint8_t*) (const __attribute__((address_space(1))) uint8_t*) su;
+#else
+    return reinterpret_cast<const uint8_t*>(p);
+#endif
+}
+
+template <int MASK>
+__device__ __forceinline__ float q4s_xor_f32(float v) {
+#if (defined(__gfx906__) || defined(STRATA_HIP_GFX906)) && defined(__HIP_DEVICE_COMPILE__)
+    if constexpr (MASK == 1)       return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0xB1,  0xF, 0xF, false));
+    else if constexpr (MASK == 2)  return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x4E,  0xF, 0xF, false));
+    else if constexpr (MASK == 4)  return __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x101F));
+    else if constexpr (MASK == 8)  return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x128, 0xF, 0xF, false));
+    else if constexpr (MASK == 16) return __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F));
+    else return __shfl_xor_sync(kFullMask, v, MASK);
+#else
+    return __shfl_xor_sync(kFullMask, v, MASK);
+#endif
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int off = 16; off >= 1; off >>= 1) {
-        v += __shfl_xor_sync(kFullMask, v, off);
-    }
+    v += q4s_xor_f32<16>(v);
+    v += q4s_xor_f32<8>(v);
+    v += q4s_xor_f32<4>(v);
+    v += q4s_xor_f32<2>(v);
+    v += q4s_xor_f32<1>(v);
     return v;
 }
 
@@ -100,18 +130,23 @@ __device__ __forceinline__ void fwht128_warp(float& v0, float& v1, float& v2, fl
     v1 = a1 + a3;
     v2 = a0 - a2;
     v3 = a1 - a3;
-#pragma unroll
-    for (int mask = 1; mask <= 16; mask <<= 1) {
-        const bool upper = (lane & mask) != 0;
-        const float p0 = __shfl_xor_sync(kFullMask, v0, mask);
-        const float p1 = __shfl_xor_sync(kFullMask, v1, mask);
-        const float p2 = __shfl_xor_sync(kFullMask, v2, mask);
-        const float p3 = __shfl_xor_sync(kFullMask, v3, mask);
+    auto stage = [&](auto mask_c) {
+        constexpr int M = decltype(mask_c)::value;
+        const bool upper = (lane & M) != 0;
+        const float p0 = q4s_xor_f32<M>(v0);
+        const float p1 = q4s_xor_f32<M>(v1);
+        const float p2 = q4s_xor_f32<M>(v2);
+        const float p3 = q4s_xor_f32<M>(v3);
         v0 = upper ? (p0 - v0) : (v0 + p0);
         v1 = upper ? (p1 - v1) : (v1 + p1);
         v2 = upper ? (p2 - v2) : (v2 + p2);
         v3 = upper ? (p3 - v3) : (v3 + p3);
-    }
+    };
+    stage(std::integral_constant<int, 1>{});
+    stage(std::integral_constant<int, 2>{});
+    stage(std::integral_constant<int, 4>{});
+    stage(std::integral_constant<int, 8>{});
+    stage(std::integral_constant<int, 16>{});
     v0 *= kNorm128;
     v1 *= kNorm128;
     v2 *= kNorm128;
@@ -305,7 +340,11 @@ k_q4s_fwht128(const float* x, float* y, int n128) {
 // 100% CUDA/HIP Graph capturable, 0-ULP bit-identical, 0 stack / 0 local arrays.
 // -----------------------------------------------------------------------------
 template <bool DN>
+#if defined(STRATA_HIP_GFX906) || defined(__gfx906__)
+__global__ void __launch_bounds__(128, 4)
+#else
 __global__ void __launch_bounds__(128, 6)
+#endif
 k_q4s_grouped_gemv(const unsigned long long* __restrict__ grp_ptr,
                    const int32_t* __restrict__ grp_start,
                    const int32_t* __restrict__ n_groups_dev,
@@ -330,7 +369,7 @@ k_q4s_grouped_gemv(const unsigned long long* __restrict__ grp_ptr,
     int tab_kind = 0;
 
     for (int g = static_cast<int>(blockIdx.y); g < ng; g += static_cast<int>(gridDim.y)) {
-        const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+        const uint8_t* blob = q4s_exp_blob(grp_ptr[g]);
         if (!blob) continue;
         const int s0 = grp_start[g];
         const int s1 = grp_start[g + 1];
@@ -424,7 +463,7 @@ k_q4s_grouped_act(const unsigned long long* __restrict__ grp_ptr,
     const int ng = n_groups_dev ? min(n_groups_dev[0], cap_groups) : cap_groups;
 
     for (int g = static_cast<int>(blockIdx.x); g < ng; g += static_cast<int>(gridDim.x)) {
-        const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+        const uint8_t* blob = q4s_exp_blob(grp_ptr[g]);
         if (!blob) continue;
         const int s0 = grp_start[g];
         const int s1 = grp_start[g + 1];
@@ -854,7 +893,7 @@ k_q4s_prefill_act(const unsigned long long* __restrict__ grp_ptr,
     const int e = static_cast<int>(blockIdx.x);
     if (e >= n_entries) return;
     const int g = ent_grp[e];
-    const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+    const uint8_t* blob = q4s_exp_blob(grp_ptr[g]);
     if (!blob) return;
 
     const Q4sBlobHeader* hdr = reinterpret_cast<const Q4sBlobHeader*>(blob);
@@ -911,7 +950,7 @@ k_q4s_scalar_tile(const unsigned long long* __restrict__ grp_ptr,
     if (tile >= ntiles_ptr[0]) return;
     const int g = tile_g[tile];
     const int jt = tile_j[tile];
-    const uint8_t* blob = reinterpret_cast<const uint8_t*>(grp_ptr[g]);
+    const uint8_t* blob = q4s_exp_blob(grp_ptr[g]);
     if (!blob) return;
 
     const int s0 = grp_start[g];

@@ -345,8 +345,8 @@ void row_top_prob_split(const float* logits, int n_rows, int n_vocab, const int3
 /// be mapped host memory read after the window's own sync.  Graph-capturable; CUDA and HIP.
 inline constexpr int kNonfiniteBlocks = 16;
 void logits_nonfinite_rows(const float* logits, int n_rows, int n, uint32_t* flags, void* stream);
-/// True where row_top_prob_split runs as its own kernel: CUDA, HIP gfx12 / gfx1101 by default, or any wave32 HIP
-/// device with STRATA_MULTI_BLOCK_ARGMAX=1 (wave64 HIP keeps the one-block row_top_prob).  STRATA_MULTI_BLOCK_ARGMAX=0: off.
+/// True where row_top_prob_split runs as its own kernel: CUDA, HIP gfx12 / gfx1101 by default, any wave32 HIP
+/// device or gfx906 opt-in with STRATA_MULTI_BLOCK_ARGMAX=1 (other wave64 HIP keeps the one-block row_top_prob).  STRATA_MULTI_BLOCK_ARGMAX=0: off.
 bool multi_block_head_ops();
 /// True where the verify head's and the draft's greedy pick should be argmax_rows: CUDA sm_80 to sm_89 (sm_7x opt-in
 /// via STRATA_ARGMAX_ROWS_SM70=1; sm_90+ has sample_tokens' cluster kernel), or HIP where multi_block_head_ops() is

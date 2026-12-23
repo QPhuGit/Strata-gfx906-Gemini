@@ -191,6 +191,12 @@ bool batch_wide_commit_groups_enabled() {
 #include <exception>
 #include "strata/platform/cpu_relax.hpp"
 
+#if defined(STRATA_HIP_GFX906)
+#define STRATA_FORK_JOIN_EVENT_FLAGS (cudaEventDisableTiming | hipEventReleaseToDevice)
+#else
+#define STRATA_FORK_JOIN_EVENT_FLAGS cudaEventDisableTiming
+#endif
+
 #if defined(STRATA_GPU_METAL)
 // The Metal backend's decode window (metal/src/engine/window.cpp): this file's init/run/commit hand over to it.
 namespace strata::metal_engine {
@@ -560,7 +566,7 @@ bool env_nonzero(const char* name) {
 }
 std::atomic<bool> g_mk_off{false};
 bool g_megakernel() {
-#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)   // gfx906 too (opt-in)
     static const bool on = [] {
         const char* v = std::getenv("STRATA_MEGAKERNEL");
         return v != nullptr && std::atoi(v) != 0;
@@ -1921,8 +1927,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     if (cudaEventCreateWithFlags(&commit_done_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&ev_fork_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming) != cudaSuccess) {
+        cudaEventCreateWithFlags(&ev_fork_, STRATA_FORK_JOIN_EVENT_FLAGS) != cudaSuccess ||
+        cudaEventCreateWithFlags(&ev_join_, STRATA_FORK_JOIN_EVENT_FLAGS) != cudaSuccess) {
         err = "verify: event create failed";
         return false;
     }
@@ -1940,10 +1946,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const char* v = std::getenv("STRATA_DF_BRANCH");
         df_branch_ = v != nullptr && std::atoi(v) != 0;
         if (df_branch_ && df_fork_ == nullptr) {
-            bool okb = cudaEventCreateWithFlags(&df_fork_, cudaEventDisableTiming) == cudaSuccess;
+            bool okb = cudaEventCreateWithFlags(&df_fork_, STRATA_FORK_JOIN_EVENT_FLAGS) == cudaSuccess;
             for (int i = 0; i < 2 && okb; ++i)
                 okb = ((green_ != nullptr && green_->active()) ? make_stream(&df_side_[i], 0) : cudaStreamCreateWithFlags(&df_side_[i], cudaStreamNonBlocking)) == cudaSuccess &&
-                      cudaEventCreateWithFlags(&df_join_[i], cudaEventDisableTiming) == cudaSuccess;
+                      cudaEventCreateWithFlags(&df_join_[i], STRATA_FORK_JOIN_EVENT_FLAGS) == cudaSuccess;
             if (!okb) { cudaGetLastError(); df_branch_ = false; }
         }
     }
@@ -4505,7 +4511,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 bool gate_quantized = false;
                 if (!qsa_gated_q8_done && !qsa_fused_gq) {
                     if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
                     // QIL can produce a second layout; LoRA consumers still need the FP32 buffer.
                     static const bool explicit_qil = std::getenv("STRATA_QIL") != nullptr;
                     if (!explicit_qil && native_qsa_enabled()
@@ -4783,7 +4789,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         const char* v = std::getenv("STRATA_ROUTE_W64");
                         return v == nullptr || v[0] == '\0' || v[0] != '0';
                     }();
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
                     const int route_plan_max_n = (strata::kernels::kVerifyMaxT >= 16 && route_w64_on)
                                                      ? std::min<int>((int) strata::kernels::kVerifyMaxT, 64)
                                                      : 8;

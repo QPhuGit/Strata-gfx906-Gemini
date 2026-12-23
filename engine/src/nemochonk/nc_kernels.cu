@@ -1015,6 +1015,81 @@ static void launch_bf16_gemm_wmma(const __nv_bfloat16* A, const __nv_bfloat16* W
 }
 #endif
 
+#if defined(STRATA_USE_HIP) && defined(STRATA_HIP_GFX906)
+__global__ void __launch_bounds__(256) k_g906_bf16_to_f16_clamped(
+    const __nv_bfloat16* __restrict__ src, __half* __restrict__ dst, int64_t n) {
+    const int64_t i = (int64_t)blockIdx.x * 256 + threadIdx.x;
+    if (i < n) {
+        float v = __bfloat162float(src[i]);
+        v = fminf(fmaxf(v, -65504.0f), 65504.0f);
+        dst[i] = __float2half(v);
+    }
+}
+
+template <bool OUT_F32>
+static bool g906_bf16_linear_f16(cublasHandle_t handle,
+                                 const __nv_bfloat16* A, const __nv_bfloat16* W,
+                                 __nv_bfloat16* C_bf16, float* C_f32,
+                                 int M, int N, int K, cudaStream_t stream) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NCX_G906_BF16_F16");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    if (!enabled || N > 4096 || K > 12288) return false;
+    constexpr int MC = 1024;
+    const int mc0 = M < MC ? M : MC;
+    const size_t nw = (size_t)N * (size_t)K;
+    const size_t na = (size_t)mc0 * (size_t)K;
+    const size_t half_bytes = (((nw + na) * sizeof(__half)) + 255u) & ~(size_t)255u;
+    const size_t out_bytes = OUT_F32 ? 0u : ((size_t)mc0 * (size_t)N * sizeof(float));
+    const size_t total_bytes = half_bytes + out_bytes;
+
+    int dev = 0;
+    cudaGetDevice(&dev);
+    dev &= 15;
+    static void* s_buf[16] = {};
+    static size_t s_cap[16] = {};
+    if (total_bytes > s_cap[dev]) {
+        void* nb = nullptr;
+        if (cudaMalloc(&nb, total_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        if (s_buf[dev]) cudaFree(s_buf[dev]);
+        s_buf[dev] = nb;
+        s_cap[dev] = total_bytes;
+    }
+
+    __half* w_f16 = reinterpret_cast<__half*>(s_buf[dev]);
+    __half* a_f16 = w_f16 + nw;
+    float* c_tmp = OUT_F32 ? nullptr : reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(s_buf[dev]) + half_bytes);
+
+    k_g906_bf16_to_f16_clamped<<<(int)((nw + 255) / 256), 256, 0, stream>>>(W, w_f16, (int64_t)nw);
+    const float alpha = 1.0f, beta = 0.0f;
+    for (int m0 = 0; m0 < M; m0 += MC) {
+        const int mc = (M - m0 < MC) ? (M - m0) : MC;
+        const size_t na_c = (size_t)mc * (size_t)K;
+        k_g906_bf16_to_f16_clamped<<<(int)((na_c + 255) / 256), 256, 0, stream>>>(A + (size_t)m0 * K, a_f16, (int64_t)na_c);
+        float* c_dst = OUT_F32 ? (C_f32 + (size_t)m0 * N) : c_tmp;
+        const cublasStatus_t st_cb = cublasGemmEx(
+            handle, CUBLAS_OP_T, CUBLAS_OP_N,
+            N, mc, K,
+            &alpha,
+            w_f16, CUDA_R_16F, K,
+            a_f16, CUDA_R_16F, K,
+            &beta,
+            c_dst, CUDA_R_32F, N,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (st_cb != CUBLAS_STATUS_SUCCESS) return false;
+        if constexpr (!OUT_F32) {
+            const int64_t nc = (int64_t)mc * N;
+            k_f32_to_bf16_cvt<<<(int)((nc + 255) / 256), 256, 0, stream>>>(c_tmp, C_bf16 + (size_t)m0 * N, nc);
+        }
+    }
+    return true;
+}
+#endif
+
 void nc_bf16_linear(cublasHandle_t handle,
                     const __nv_bfloat16* A, const __nv_bfloat16* W,
                     __nv_bfloat16* C, int M, int N, int K, cudaStream_t stream,
@@ -1024,6 +1099,9 @@ void nc_bf16_linear(cublasHandle_t handle,
         return;
     }
     cublasSetStream(handle, stream);
+#if defined(STRATA_USE_HIP) && defined(STRATA_HIP_GFX906)
+    if (g906_bf16_linear_f16<false>(handle, A, W, C, nullptr, M, N, K, stream)) return;
+#endif
     const float alpha = 1.0f, beta = 0.0f;
     const int sm = current_device_sm();
     if (sm >= 80) {
@@ -1093,6 +1171,9 @@ void nc_bf16_linear_f32(cublasHandle_t handle,
         return;
     }
     cublasSetStream(handle, stream);
+#if defined(STRATA_USE_HIP) && defined(STRATA_HIP_GFX906)
+    if (g906_bf16_linear_f16<true>(handle, A, W, nullptr, C, M, N, K, stream)) return;
+#endif
     const float alpha = 1.0f, beta = 0.0f;
     const int sm = current_device_sm();
     if (sm >= 80) {

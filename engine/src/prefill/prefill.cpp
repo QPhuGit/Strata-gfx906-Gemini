@@ -1295,6 +1295,12 @@ inline bool gr_unfused() {
     return v;
 }
 
+// Opt-in STRATA_HC_MIX_H16=1: keep FP16-out up rows packed when m.f16_io is active and read halves directly in gr_mix_r_h16 (bitwise identical).
+inline bool hc_mix_h16() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_HC_MIX_H16"); return e && e[0] == '1'; }();
+    return v;
+}
+
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
 // STRATA_PF_ALLOC_TRACE=1 (diagnostic, no behaviour change; round 0216): the free-memory figure (cudaMemGetInfo) around the prompt path's
@@ -2269,7 +2275,7 @@ inline int64_t pf_gemm_scratch_elems() {
     return strata::core::pf_alias_gemm_scratch_elems(strata::core::pf_alias_enabled(), N, C, kQFull, GEMM_SCRATCH);
 }
 inline bool pf_gdn_alias_on() {
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
     return strata::core::pf_alias_gdn_enabled(strata::core::pf_alias_enabled(), true);
 #else
     return strata::core::pf_alias_gdn_enabled(strata::core::pf_alias_enabled(), false);
@@ -4508,7 +4514,7 @@ uint64_t Prefill::bytes_needed_owned(const core::ModelGeometry& g, const core::S
 // to this object: unsupported shapes, low memory and user overrides keep the loan.
 uint64_t Prefill::reserve_resident_slab(const core::ModelGeometry& g, const core::SessionState& ss,
                                        int64_t chunk, uint64_t keep) {
-#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && defined(STRATA_PREFILL_FUSED)
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && defined(STRATA_PREFILL_FUSED)
     Impl& m = *impl_;
     if (m.T || m.slab || chunk < 1 || chunk > 4096 || g.n_embd != 2048 || g.n_layers != 40 ||
         g.n_expert != 256 || g.n_expert_used != 8 || g.n_ff != 512 ||
@@ -6157,7 +6163,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         host_setup_ms += ms_since(tsetup);
         bool normed = false;   // F-2: the previous half's write already normed R for this half (grs, xn16)
-#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER && !defined(STRATA_USE_HIP)
+#if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
         cuda_provider::ScheduleScope schedule_scope(T>=2048 && T<=32768 && N==2048 && K==8 ? m.schedule : operations::PrefillSchedule{});
 #endif
         bool inj_ready = false;   // K9-C2: the previous half's write already computed this half's inj into inj_cur
@@ -6583,7 +6589,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                            m.grs, (const float*) wn->data, mixed_out, m.mixed_bf, mixed_h_out, T, m.cs, use_r16);
                     }
                 }
-                if (!upmixed && !bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) return false;
+                const bool h16_skip = m.f16_io && hc_mix_h16() && !gr_unfused() && !m.lo16_lo;
+                bool did_h16 = false;
+                if (!upmixed) {
+                    m.gemm.set_f16_no_widen(h16_skip);
+                    if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err, 0, m.lo16_lo, 0, m.cs)) {
+                        m.gemm.set_f16_no_widen(false);
+                        return false;
+                    }
+                    did_h16 = h16_skip && m.gemm.f16_no_widen_hit();
+                    m.gemm.set_f16_no_widen(false);
+                }
                 pt.mark(kPfHcInj, cs);
 #if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                 if (!hcd && inj_ready && pf_fuse_inject_mode() == 2 && inj_alt != nullptr) {
@@ -6629,6 +6645,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gr_mix(m.xn, m.gated, mixed_out, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
                 } else if (use_r16 && !m.mixed_bf_lo) {
                     gr_mix_r_rb16(m.Rb16, m.grs, (const float*) wn->data, m.gated, mixed_out, m.mixed_bf, T, m.cs, mixed_h_out);
+                } else if (did_h16) {
+                    gr_mix_r_h16(m.R, m.grs, (const float*) wn->data, m.gated, mixed_out, m.mixed_bf, T, m.cs, m.mixed_h,
+                                 m.mixed_bf_lo);
                 } else {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
                     if (r16_live) gr_mix_r_r16(m.R16, m.grs, (const float*) wn->data, m.gated, mixed_out, m.mixed_bf, T, m.cs, m.mixed_h);

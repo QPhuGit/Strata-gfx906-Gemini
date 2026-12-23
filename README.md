@@ -1,3 +1,21 @@
+<!-- STRATA-GFX906-GEMINI-BANNER -->
+> This fork extends upstream **Strata v0.2.37** (`strata 0.1.89`, `strata-nemochonk 0.1.89`, `strata-inkling 0.1.83`) with general AMD HIP & `gfx906` (Radeon Pro VII / Radeon VII / Instinct MI50 16 GB & 32 GB / MI60) Wave64 DLOPS (`v_dot4_i32_i8`, `v_dot2_f32_f16`, `v_fma_mix_f32`, `v_perm_b32`, GFX9 DPP + `ds_swizzle_b32`), unified `librocblas` Tensile FP16 prefill (`Qwen3.8` & `Qwen4`), `qsa_prompt_attn_gfx906`, `DFlash 2` / `DMTP-5` Wave64 speculative decoding, Clang 23 / ROCm 7.14 Wave64 `ballot_sync` fixes, and NUMA-aware AVX2 host optimizations — **with zero 16 GB / MI50 hardcoding, automatic GPU/ISA rollback, 100% Bitwise-Exact defaults where applicable, and opt-in `STRATA_G906_FAST_RO=1`**.
+>
+> - **`NemoChonk-Nano-95B-A7B Ultra` (`strata-nemochonk 0.1.89`, `47.22 GiB`, MI50 32 GB + AVX2 RAM) — `v2.6.0` Long-Context Overdrive:** `0` active VGPR spills across all Phase 3 & Phase 4 kernels (`sdot4` Trunk + 2D-tiled MoE, full-Wave64 GDP, `64×64` tiled `fdot2` Lightning Indexer, register-Q decode Indexer, `60`-CU deterministic Radix Top-2048 with zero-contention bin-1024 counting, `Unified X8` DMTP-5):
+>   - **Long-Context Prefill & Deep Decode:** **`981.6 tok/s`** @ **64K** (`66.77 s`, surpassing RDNA4 R9700 4K WMMA `956 tok/s`!) and **`932.3 tok/s`** @ **128K** (`140.59 s`); deep decode holds nearly flat at **`49.57 tok/s`** @ 64K and **`48.28 tok/s`** @ 128K (`0` SSD reads).
+>   - **Speculative Decode & Fidelity:** **`78.2 tok/s`** **`DMTP-5`** (`×1.60`, `3/3` identical @ 4K), **`71.1 tok/s`** (`×1.73`, `58/58` identical @ 12K with `NCX_EXP_I8=2`); `60`-CU Top-K **`64/64` 100% bit-exact** @ 12K; `ncx golden` 12K (`IDX_FDOT2`): **`12,288/12,288` (`100.00%` Top-1), `KL mean = 0.000013`**; GPU `Vision.strata` PASS.
+> - **`Qwen4-35B-A3B` Unified One-Engine (`strata-q4` / `strata-q4-gguf 0.1.89`, MI50 32 GB, `100% VRAM`):** Fixed `v0.2.37` `gemm.hpp` 104 B ODR mismatch, blocked `sm_90 HOPPER` misdetection on `gfx906`, and verified all 4 targets (`5/5` core parity + `gfx906_gdn_rec_head` + `gdn_chunk_layout_test` PASS):
+>   - **`GSQ-RCO-IQ3_S` (`3.50 bpw`):** **`1,256.7 tok/s`** @ 4K & **`1,355.1 tok/s`** @ 16K (`--prefill 8192`) prefill; **`102.73 tok/s`** @ 4K & **`101.80 tok/s`** @ 16K MTP `--spec 3` (`128/128` exact @ `FAST_RO=0`).
+>   - **`GSQ-RCO-Q4_K_S` (`4.50 bpw`, `100.6%` BF16 recovery):** **`1,093–1,110 tok/s`** @ 4K & **`1,247.4 tok/s`** @ 16K prefill; **`54.53 tok/s`** plain -> **`98.97 tok/s`** MTP `--spec 3` (`draft_vocab_en.bin`, **`128/128` exact**) / **`101.14 tok/s`** (`--spec 4 --spec-min-p 0.5`) @ 4K, **`89.59 tok/s`** @ 16K.
+>   - **`Balanced.strata` (One-Engine `Q4S`) & `Loop T=2`:** **`69.45 tok/s`** MTP `--spec 3` @ 16K (`FAST_RO=0`, `476.2 tok/s` PP); **`Loop T=2` (`#10734` Gate) PASS (`rc=0`)** at `318.5 tok/s` PP / `27.20 tok/s` decode.
+> - **`Qwen3.8-Flash-Next` (`strata 0.1.89`) & `Inkling-2-Mini v2` (`strata-inkling 0.1.83`):** Includes Clang 23 / ROCm 7.14 Wave64 `ballot_sync` & `ink_hip_df2.hip.h` fixes.
+> - **Docker Hub (`qphu/strata-gfx906-gemini`) & Guides:** Ultra-slim Ubuntu 24.04 + ROCm 7.14 image shipping `strata-nemochonk`, `strata-q4` (`strata-q4-gguf`), `strata`, `strata-inkling`, `strata-vision`, `strata-vision-hip`, `strata-topo`, `tune_rocblas` & fixed `mtp_qwen4_rt.py` under clean SemVer tags (`2.6.0`, `2.6`, `2`, `latest`) — see [**`docs/USER_GUIDE_GFX906.md`**](docs/USER_GUIDE_GFX906.md), [**`docs/GFX906_OPTIMIZATION.md`**](docs/GFX906_OPTIMIZATION.md) & [**`docs/DOCKER_GFX906.md`**](docs/DOCKER_GFX906.md).
+>
+> **General AMD HIP & Vega 20 (`gfx906`) Unified Build — Release `v2.6.0` / Strata `v0.2.37` (`0.1.89`)**
+> - *Optimization engineering & ISA analysis developed with **Gemini Argon and Neon**.*
+
+---
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
